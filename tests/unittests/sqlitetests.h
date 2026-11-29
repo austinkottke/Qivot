@@ -154,6 +154,8 @@ private Q_SLOTS:
     void jsonComplex();
     /// Test CBOR <-> model mapping (QiCborMapper)
     void cborMapper();
+    /// Every field type, with edge values, through SQLite, JSON and CBOR
+    void typeRoundTrip();
 
     /// Test reactive change notifications (QiListModel live auto-refresh)
     void reactive();

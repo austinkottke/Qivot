@@ -1,3 +1,23 @@
+Unreleased
+==========
+
+A new test sends every field type, with edge values, through SQLite, JSON and
+CBOR. It found these, now fixed:
+
+ * QVariantMap / QVariantList fields were saved as an empty string, losing their
+   contents. They are now stored as JSON text, as documented.
+ * Enum fields on Qt 5 were written to JSON as null, and could be stored as
+   empty text. Enums are now always stored and written as their integer.
+ * QiJsonMapper wrote QByteArray fields as plain text instead of base64 (seen
+   on Qt 6), so they did not survive a JSON round trip.
+ * A NULL QStringList, QJsonObject or QJsonArray column loaded as an empty
+   value instead of NULL.
+ * An empty QStringList was stored as NULL, and read back from text as [""].
+
+Known limits, now documented: a QStringList holding one empty string reads back
+as an empty list; SQLite cannot hold a quint64 above qint64's maximum; on Qt 5,
+SQLite returns an empty QByteArray as NULL.
+
 Release 1.0.6
 =============
 

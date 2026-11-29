@@ -2981,6 +2981,25 @@ private:
 #include <QJsonDocument>
 #include <QMap>
 #include <QStringList>
+#include <type_traits>
+
+namespace QiFieldDetail {
+
+/// An enum value is stored (and written to JSON) as its integer. Qt 5 would
+/// otherwise bind it as empty text and write it to JSON as null.
+template <typename T>
+inline QVariant storedValue(const QVariant &value, bool convert, std::true_type /*is enum*/) {
+    if (convert && value.userType() == qMetaTypeId<T>())
+        return QVariant(static_cast<qlonglong>(value.value<T>()));
+    return value;
+}
+
+template <typename T>
+inline QVariant storedValue(const QVariant &value, bool, std::false_type) {
+    return value;
+}
+
+} // namespace QiFieldDetail
 
 /// Database field
 /**
@@ -3048,7 +3067,8 @@ public:
 
     /// Get the value of the field
     inline QVariant get(bool convert = false) const {
-        return QiBaseField::get(convert);
+        return QiFieldDetail::storedValue<T>(QiBaseField::get(convert), convert,
+                                             std::is_enum<T>());
     }
 
     /// Set the value of the field
@@ -3141,10 +3161,19 @@ inline const char *stringListSeparator() { return " & "; }
 
 } // namespace QiFieldDetail
 
+// The container fields below are stored as text. A NULL column arrives as a null
+// QString; it stays NULL rather than turning into an empty container.
+
 template <>
 inline bool QiField<QStringList>::set(QVariant value) {
     if (value.userType() == QMetaType::QString) {
+        if (value.isNull())
+            return QiBaseField::set(QVariant());
         QString str = value.toString();
+        // "" is how an empty list is stored, so it reads back as an empty list.
+        // (A list holding only one empty string is stored the same way.)
+        if (str.isEmpty())
+            return QiBaseField::set(QStringList());
         QStringList list = str.split(QiFieldDetail::stringListSeparator());
         QStringList result;
         foreach (str, list) {
@@ -3166,7 +3195,9 @@ inline QVariant QiField<QStringList>::get(bool convert) const {
         foreach (str, list) {
             result << QiFieldDetail::escapeStringListItem(str);
         }
-        val = result.join(QiFieldDetail::stringListSeparator());
+        const QString joined = result.join(QiFieldDetail::stringListSeparator());
+        // An empty list joins to a null string, which would be stored as NULL.
+        val = joined.isNull() ? QStringLiteral("") : joined;
     }
 
     return val;
@@ -3177,7 +3208,8 @@ inline QVariant QiField<QStringList>::get(bool convert) const {
 template <>
 inline bool QiField<QJsonObject>::set(QVariant value) {
     if (value.userType() == QMetaType::QString)
-        value = QJsonDocument::fromJson(value.toString().toUtf8()).object();
+        value = value.isNull() ? QVariant()
+                               : QVariant(QJsonDocument::fromJson(value.toString().toUtf8()).object());
     return QiBaseField::set(value);
 }
 
@@ -3192,7 +3224,8 @@ inline QVariant QiField<QJsonObject>::get(bool convert) const {
 template <>
 inline bool QiField<QJsonArray>::set(QVariant value) {
     if (value.userType() == QMetaType::QString)
-        value = QJsonDocument::fromJson(value.toString().toUtf8()).array();
+        value = value.isNull() ? QVariant()
+                               : QVariant(QJsonDocument::fromJson(value.toString().toUtf8()).array());
     return QiBaseField::set(value);
 }
 
@@ -3201,6 +3234,41 @@ inline QVariant QiField<QJsonArray>::get(bool convert) const {
     QVariant val = QiBaseField::get(convert);
     if (convert && val.userType() == QMetaType::QJsonArray)
         return QString::fromUtf8(QJsonDocument(val.toJsonArray()).toJson(QJsonDocument::Compact));
+    return val;
+}
+
+// QVariantMap / QVariantList fields are stored as JSON text, like QJsonObject /
+// QJsonArray. Their values must be JSON-representable (numbers, strings, bools,
+// null, and nested maps and lists of those).
+template <>
+inline bool QiField<QVariantMap>::set(QVariant value) {
+    if (value.userType() == QMetaType::QString)
+        value = value.isNull() ? QVariant()
+                               : QVariant(QJsonDocument::fromJson(value.toString().toUtf8()).object().toVariantMap());
+    return QiBaseField::set(value);
+}
+
+template <>
+inline QVariant QiField<QVariantMap>::get(bool convert) const {
+    QVariant val = QiBaseField::get(convert);
+    if (convert && val.userType() == QMetaType::QVariantMap)
+        return QString::fromUtf8(QJsonDocument(QJsonObject::fromVariantMap(val.toMap())).toJson(QJsonDocument::Compact));
+    return val;
+}
+
+template <>
+inline bool QiField<QVariantList>::set(QVariant value) {
+    if (value.userType() == QMetaType::QString)
+        value = value.isNull() ? QVariant()
+                               : QVariant(QJsonDocument::fromJson(value.toString().toUtf8()).array().toVariantList());
+    return QiBaseField::set(value);
+}
+
+template <>
+inline QVariant QiField<QVariantList>::get(bool convert) const {
+    QVariant val = QiBaseField::get(convert);
+    if (convert && val.userType() == QMetaType::QVariantList)
+        return QString::fromUtf8(QJsonDocument(QJsonArray::fromVariantList(val.toList())).toJson(QJsonDocument::Compact));
     return val;
 }
 
@@ -8349,6 +8417,12 @@ QJsonObject QiJsonMapper::toJson(const QiAbstractModel *model) {
         // representation (convert = true).
         const bool structured = qiIsStructuredJson(field->type);
         QVariant value = metaInfo->value(model, field->name, !structured);
+        // Bytes go out as base64, the form jsonToVariant() reads back.
+        // (QJsonValue::fromVariant would write them as text, mangling binary.)
+        if (field->type == QMetaType::QByteArray && value.userType() == QMetaType::QByteArray) {
+            object.insert(field->name, QString::fromLatin1(value.toByteArray().toBase64()));
+            continue;
+        }
         object.insert(field->name, QJsonValue::fromVariant(value));
     }
 

@@ -1,6 +1,7 @@
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QDateTime>
+#include <limits>
 #include <QThread>
 #include <QTemporaryDir>
 #include <QFile>
@@ -219,6 +220,35 @@ public:
 };
 QI_DECLARE_MODEL(Doc, "doc", QI_FIELD(docName), QI_FIELD(meta), QI_FIELD(tags));
 
+// One field of every supported type, for typeRoundTrip().
+class RtAll : public QiModel {
+    QI_MODEL
+public:
+    QiField<int>          i;
+    QiField<uint>         u;
+    QiField<qlonglong>    ll;
+    QiField<qulonglong>   ull;
+    QiField<float>        f;
+    QiField<double>       d;
+    QiField<bool>         b;
+    QiField<QString>      s;
+    QiField<QStringList>  sl;
+    QiField<QDateTime>    dt;
+    QiField<QDate>        day;
+    QiField<QTime>        tm;
+    QiField<QByteArray>   bytes;
+    QiField<QJsonObject>  jo;
+    QiField<QJsonArray>   ja;
+    QiField<QVariantMap>  vm;
+    QiField<QVariantList> vl;
+    QiField<Priority>     pr;
+};
+QI_DECLARE_MODEL(RtAll, "rt_all",
+                 QI_FIELD(i), QI_FIELD(u), QI_FIELD(ll), QI_FIELD(ull), QI_FIELD(f), QI_FIELD(d),
+                 QI_FIELD(b), QI_FIELD(s), QI_FIELD(sl), QI_FIELD(dt), QI_FIELD(day), QI_FIELD(tm),
+                 QI_FIELD(bytes), QI_FIELD(jo), QI_FIELD(ja), QI_FIELD(vm), QI_FIELD(vl),
+                 QI_FIELD(pr));
+
 SqliteTests::SqliteTests(QObject* parent) : QObject(parent)
 {
 }
@@ -294,6 +324,7 @@ void SqliteTests::initTestCase()
     QVERIFY ( connect.addModel<Ticket>());     // enum field
     QVERIFY ( connect.addModel<Activity>());   // QI_FIELD_AS type overrides
     QVERIFY ( connect.addModel<Doc>());        // structured JSON fields
+    QVERIFY ( connect.addModel<RtAll>());      // every field type (typeRoundTrip)
     QVERIFY ( connect.addModel<Swatch>());     // custom type converter
     QVERIFY ( connect.addModel<Tracked>());    // hooks / timestamps / soft delete
     QVERIFY ( connect.addModel<PostM>());      // many-to-many
@@ -1750,6 +1781,217 @@ void SqliteTests::cborMapper() {
     QiList<User> viaMap = QiCborMapper::map<User>(QCborValue::fromCbor(listBytes).toArray());
     QVERIFY(viaMap.size() == 2);
     QVERIFY(viaMap.at(1)->name->toString() == "B");
+}
+
+// --- typeRoundTrip helpers ---------------------------------------------------
+
+namespace {
+
+/// One value to send through the paths. `value` invalid = leave the field NULL.
+struct RtCase {
+    QString field;
+    QVariant value;
+    QVariant expected;          // invalid = same as value
+    QString paths = "SJC";      // S = SQLite, J = JSON, C = CBOR
+    QString why;                // why a path is left out
+};
+
+QString rtShow(const QVariant &v) {
+    QString out;
+    QDebug(&out).nospace() << v;
+    return out.size() > 90 ? out.left(87) + "..." : out;
+}
+
+/// Containers in any of their forms (object, map, list, JSON text) as JSON.
+QJsonValue rtJson(const QVariant &v) {
+    switch (v.userType()) {
+    case QMetaType::QJsonObject:  return v.toJsonObject();
+    case QMetaType::QJsonArray:   return v.toJsonArray();
+    case QMetaType::QVariantMap:  return QJsonObject::fromVariantMap(v.toMap());
+    case QMetaType::QVariantList: return QJsonArray::fromVariantList(v.toList());
+    case QMetaType::QString:
+    case QMetaType::QByteArray: {
+        const QJsonDocument doc = QJsonDocument::fromJson(v.toByteArray());
+        if (doc.isObject()) return doc.object();
+        if (doc.isArray())  return doc.array();
+        return QJsonValue(QJsonValue::Undefined);
+    }
+    default:
+        return QJsonValue::fromVariant(v);
+    }
+}
+
+bool rtIsNull(const QVariant &v) {
+    return !v.isValid() || v.isNull();
+}
+
+/// TRUE if `got` holds `want` for a field of QMetaType `type`; else says why.
+bool rtSame(int type, const QVariant &want, const QVariant &got, QString *why) {
+    if (rtIsNull(want)) {
+        if (rtIsNull(got))
+            return true;
+        *why = "expected NULL, got " + rtShow(got);
+        return false;
+    }
+    if (rtIsNull(got)) {
+        *why = "came back NULL";
+        return false;
+    }
+
+    bool same = false;
+    switch (type) {
+    case QMetaType::Int:
+    case QMetaType::LongLong:   same = got.toLongLong() == want.toLongLong(); break;
+    case QMetaType::UInt:
+    case QMetaType::ULongLong:  same = got.toULongLong() == want.toULongLong(); break;
+    case QMetaType::Float:      same = float(got.toDouble()) == want.toFloat(); break;
+    case QMetaType::Double:     same = got.toDouble() == want.toDouble(); break;
+    case QMetaType::Bool:       same = got.toBool() == want.toBool(); break;
+    case QMetaType::QString:    same = got.toString() == want.toString(); break;
+    case QMetaType::QStringList:same = got.toStringList() == want.toStringList(); break;
+    case QMetaType::QByteArray: same = got.toByteArray() == want.toByteArray(); break;
+    case QMetaType::QDate:      same = got.toDate() == want.toDate(); break;
+    case QMetaType::QTime:      same = got.toTime() == want.toTime(); break;
+    case QMetaType::QDateTime: {
+        // The instant must survive; the time zone it is shown in may not.
+        QDateTime g = got.toDateTime();
+        if (!g.isValid() && got.userType() == QMetaType::QString)
+            g = QDateTime::fromString(got.toString(), Qt::ISODateWithMs);
+        same = g.isValid() && g.toMSecsSinceEpoch() == want.toDateTime().toMSecsSinceEpoch();
+        break;
+    }
+    case QMetaType::QJsonObject:
+    case QMetaType::QJsonArray:
+    case QMetaType::QVariantMap:
+    case QMetaType::QVariantList:
+        same = rtJson(got) == rtJson(want);
+        break;
+    default:                    // enums: compared as their integer value
+        same = got.toLongLong() == want.toLongLong();
+        break;
+    }
+    if (!same)
+        *why = "got " + rtShow(got);
+    return same;
+}
+
+} // namespace
+
+void SqliteTests::typeRoundTrip() {
+    const qlonglong big53 = qlonglong(1) << 53;
+    const QString unicode = QString::fromUtf8("ünïcödé ✓ 日本語 😀");
+    QByteArray allBytes;
+    for (int b = 0; b < 256; ++b)
+        allBytes.append(char(b));
+    const QString lossyJson = "JSON numbers are doubles: integers past 2^53 lose precision (documented)";
+
+    QDateTime offset(QDate(2026, 3, 4), QTime(10, 36, 7, 123), Qt::OffsetFromUTC, 5 * 3600 + 1800);
+    QDateTime local(QDate(2026, 7, 1), QTime(9, 0, 0), Qt::LocalTime);
+
+    QVariantMap vmap{ { "k", 1 }, { "s", "x" }, { "list", QVariantList{ 1, "a" } } };
+    QJsonObject jobj{ { "k", 1 }, { "s", "x" }, { "n", QJsonValue::Null },
+                      { "nested", QJsonObject{ { "a", QJsonArray{ 1, 2, QJsonObject{ { "b", true } } } } } } };
+
+    const QList<RtCase> cases = {
+        { "i", 0 }, { "i", -1 }, { "i", std::numeric_limits<int>::max() },
+        { "i", std::numeric_limits<int>::min() }, { "i", QVariant() },
+        { "u", 0u }, { "u", std::numeric_limits<uint>::max() }, { "u", QVariant() },
+        { "ll", qlonglong(0) }, { "ll", qlonglong(-1) }, { "ll", big53 },
+        { "ll", big53 + 1, QVariant(), "SC", lossyJson },
+        { "ll", std::numeric_limits<qlonglong>::max(), QVariant(), "SC", lossyJson },
+        { "ll", std::numeric_limits<qlonglong>::min(), QVariant(), "SC", lossyJson },
+        { "ll", QVariant() },
+        { "ull", qulonglong(0) }, { "ull", qulonglong(big53) },
+        { "ull", qulonglong(std::numeric_limits<qlonglong>::max()), QVariant(), "SC", lossyJson },
+        // Not tested: quint64 values past qint64's max. SQLite integers are signed
+        // 64-bit, so it returns them as an approximate double; JSON goes through a
+        // double; Qt's CBOR integers are signed 64-bit.
+        { "ull", QVariant() },
+        { "f", 0.0f }, { "f", 1.5f }, { "f", -0.1f }, { "f", 3.4e38f }, { "f", QVariant() },
+        { "d", 0.0 }, { "d", 0.1 }, { "d", -2.5 }, { "d", 1e300 }, { "d", 5e-324 }, { "d", QVariant() },
+        { "b", true }, { "b", false }, { "b", QVariant() },
+        { "s", QString("") }, { "s", "plain" }, { "s", unicode }, { "s", "quote ' \" \\ back" },
+        { "s", "line\nbreak\ttab" }, { "s", "a & b \" c" }, { "s", "NULL" },
+        { "s", QString(10000, QChar('x')) }, { "s", QVariant() },
+        { "sl", QStringList() }, { "sl", QStringList{ "a" } }, { "sl", QStringList{ "a", "b c" } },
+        { "sl", QStringList{ "a & b", "say \"hi\"" } },
+        // A list holding one empty string is stored as "", like an empty list.
+        { "sl", QStringList{ "" }, QStringList(), "SJ", "stored as text" },
+        { "sl", QStringList{ "" }, QVariant(), "C" },
+        { "sl", QStringList{ "&amp;", "&quot;" } }, { "sl", QStringList{ unicode } }, { "sl", QVariant() },
+        { "dt", QDateTime::fromString("2026-03-04T05:06:07.123Z", Qt::ISODateWithMs) },
+        { "dt", offset }, { "dt", local },
+        { "dt", QDateTime::fromMSecsSinceEpoch(0, Qt::UTC) },
+        { "dt", QDateTime(QDate(1900, 1, 1), QTime(0, 0), Qt::UTC) },
+        { "dt", QDateTime(QDate(9999, 12, 31), QTime(23, 59, 59, 999), Qt::UTC) },
+        { "dt", QVariant() },
+        { "day", QDate(2026, 2, 28) }, { "day", QDate(1900, 1, 1) }, { "day", QDate(9999, 12, 31) },
+        { "day", QVariant() },
+        { "tm", QTime(0, 0) }, { "tm", QTime(23, 59, 59, 999) }, { "tm", QTime(12, 34, 56, 789) },
+        { "tm", QVariant() },
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+        { "bytes", QByteArray("") },
+#else
+        // Qt 5's SQLite driver reads a zero-length blob back as a null QByteArray.
+        { "bytes", QByteArray(""), QVariant(), "JC", "Qt 5 SQLite: empty blob reads as NULL" },
+#endif
+        { "bytes", QByteArray("hello") },
+        { "bytes", QByteArray("\x00\x01\xff", 3) }, { "bytes", allBytes }, { "bytes", QVariant() },
+        { "jo", QJsonObject() }, { "jo", jobj }, { "jo", QVariant() },
+        { "ja", QJsonArray() }, { "ja", QJsonArray{ 1, "two", QJsonValue::Null, QJsonObject{ { "a", true } }, QJsonArray{ 3 } } },
+        { "ja", QVariant() },
+        { "vm", QVariantMap() }, { "vm", vmap }, { "vm", QVariant() },
+        { "vl", QVariantList() }, { "vl", QVariantList{ 1, "a", true, vmap } }, { "vl", QVariant() },
+        { "pr", QVariant::fromValue(PrLow), 0 }, { "pr", QVariant::fromValue(PrHigh), 2 },
+        { "pr", QVariant() },
+    };
+
+    QiModelMetaInfo *meta = qiMetaInfo<RtAll>();
+    QHash<QString, int> types;
+    for (int i = 0; i < meta->size(); ++i)
+        types.insert(meta->at(i)->name, meta->at(i)->type);
+    QVERIFY(RtAll::objects().remove());
+
+    QStringList failures;
+    int checks = 0;
+    for (const RtCase &c : cases) {
+        QVERIFY2(types.contains(c.field), qPrintable("no field " + c.field));
+        const int type = types.value(c.field);
+        const QVariant want = c.expected.isValid() ? c.expected : c.value;
+        auto check = [&](const QString &path, const RtAll &got) {
+            ++checks;
+            QString why;
+            if (!rtSame(type, want, meta->value(&got, c.field), &why))
+                failures << QString("%1 %2 = %3: %4").arg(path, c.field, rtShow(c.value), why);
+        };
+
+        RtAll m;
+        if (c.value.isValid())
+            meta->setValue(&m, c.field, c.value);
+
+        if (c.paths.contains('S')) {
+            RtAll l;
+            if (!m.save())
+                failures << QString("SQLite %1 = %2: save failed: %3")
+                                .arg(c.field, rtShow(c.value), m.lastError().text());
+            else if (!l.load(QiWhere("id") == m.id()))
+                failures << QString("SQLite %1 = %2: load failed").arg(c.field, rtShow(c.value));
+            else
+                check("SQLite", l);
+        }
+        if (c.paths.contains('J')) {
+            RtAll j;
+            QiJsonMapper::fromJson(&j, QJsonDocument::fromJson(QiJsonMapper::serialize(&m)).object());
+            check("JSON", j);
+        }
+        if (c.paths.contains('C'))
+            check("CBOR", QiCborMapper::deserialize<RtAll>(QiCborMapper::serialize(&m)));
+    }
+
+    for (const QString &f : failures)
+        qWarning().noquote() << "round trip:" << f;
+    QVERIFY2(failures.isEmpty(),
+             qPrintable(QString("%1 of %2 round trips lost data").arg(failures.size()).arg(checks)));
 }
 
 void SqliteTests::reactive() {

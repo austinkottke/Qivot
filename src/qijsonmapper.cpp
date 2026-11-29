@@ -127,6 +127,12 @@ QJsonObject QiJsonMapper::toJson(const QiAbstractModel *model) {
         // representation (convert = true).
         const bool structured = qiIsStructuredJson(field->type);
         QVariant value = metaInfo->value(model, field->name, !structured);
+        // Bytes go out as base64, the form jsonToVariant() reads back.
+        // (QJsonValue::fromVariant would write them as text, mangling binary.)
+        if (field->type == QMetaType::QByteArray && value.userType() == QMetaType::QByteArray) {
+            object.insert(field->name, QString::fromLatin1(value.toByteArray().toBase64()));
+            continue;
+        }
         object.insert(field->name, QJsonValue::fromVariant(value));
     }
 

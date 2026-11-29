@@ -561,6 +561,11 @@ ticket.priority = High;                                   // stores 2
 Ticket::objects().filter( Ticket::col().priority == High ).all();
 ```
 
+A `QStringList` is stored as one text value, so an empty list and a list holding a
+single empty string are stored alike and both read back as an empty list. SQLite
+integers are signed 64-bit: a `quint64` above `qint64`'s maximum comes back as an
+approximate double.
+
 ### Field options
 
 Options are passed as the optional second argument of `QI_FIELD` and combined
