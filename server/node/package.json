@@ -1,0 +1,13 @@
+{
+  "name": "qivot-sync-server",
+  "version": "1.0.0",
+  "description": "A Qivot offline-sync server in plain Node: node:http + node:sqlite, no dependencies.",
+  "type": "module",
+  "license": "MIT",
+  "main": "store.mjs",
+  "bin": { "qivot-sync-server": "server.mjs" },
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node server.mjs --schema schema.json"
+  }
+}

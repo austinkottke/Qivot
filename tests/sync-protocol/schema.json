@@ -1,0 +1,27 @@
+{
+    "protocol": 1,
+    "tables": {
+        "sync_note": {
+            "columns": [
+                "title",
+                "body",
+                "done",
+                "rank"
+            ],
+            "key": "noteId",
+            "parents": {
+            }
+        },
+        "sync_tag": {
+            "columns": [
+                "label",
+                "note"
+            ],
+            "key": "tagId",
+            "parents": {
+                "note": "sync_note"
+            }
+        }
+    }
+}
+

@@ -27,7 +27,8 @@ SOURCES += main.cpp \
     schematests.cpp \
     validationtests.cpp \
     livelisttests.cpp \
-    sharedchangetests.cpp
+    sharedchangetests.cpp \
+    synctests.cpp
 
 HEADERS += \
     testobjectrunner.h \
@@ -37,7 +38,8 @@ HEADERS += \
     schematests.h \
     validationtests.h \
     livelisttests.h \
-    sharedchangetests.h
+    sharedchangetests.h \
+    synctests.h
 
 include (../../src/qivot.pri)
 include(../models/models.pri)

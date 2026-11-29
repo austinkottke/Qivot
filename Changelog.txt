@@ -1,6 +1,25 @@
 Unreleased
 ==========
 
+Offline sync: devices edit data offline, then merge it through a server.
+
+ * QiSync (device), QiSyncServer (Qt 6.8+, Qivot::syncserver) and a Node
+   server (server/node), speaking one documented protocol
+   (docs/sync-protocol.md). Every write to a synced table is captured with
+   SQLite triggers. Edits merge field by field, with hybrid logical clocks.
+   Deletes are final. Concurrent edits are reported through QiSync::conflict.
+ * QiSyncHttpTransport (qivot-network.pri / QIVOT_WITH_NETWORK), QiSyncHub,
+   QiSyncReplica and QiSyncWire underneath.
+ * qiUlid(): sortable, unique string ids for records made offline.
+ * examples/tutorial6: offline sync, step by step, in one program.
+ * examples/syncnotes: offline sync from the command line, with a demo script.
+ * Tests: 28 unit tests (on Qt 5.15 and 6), a 16-test protocol suite both
+   servers pass, and three devices syncing over HTTP
+   (tools/run-sync-tests.sh).
+
+Round-trip fixes (since 1.0.6)
+------------------------------
+
 A new test sends every field type, with edge values, through SQLite, JSON and
 CBOR. It found these, now fixed:
 

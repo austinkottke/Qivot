@@ -6513,6 +6513,326 @@ private:
 
 #endif // QiSQLITESTATEMENT_H
 
+// ---- src/qisyncreplica.h -----------------------------------------
+#ifndef QiSYNCREPLICA_H
+#define QiSYNCREPLICA_H
+
+#include <QHash>
+#include <QJsonObject>
+#include <QList>
+#include <QString>
+#include <QStringList>
+#include <QVariant>
+#include <QSqlQuery>
+
+/// One new version of one field of one record (see docs/sync-protocol.md)
+struct QiSyncChange {
+    QString table;
+    QString pk;
+    QString col;            ///< a column, or QiSyncChange::deletedColumn() for a delete
+    qint64 hlc = 0;         ///< hybrid logical clock stamp
+    QString node;           ///< the node that made the edit
+    QVariant value;         ///< the stored SQL value (true for a delete)
+    qint64 baseHlc = 0;     ///< the version the editor replaced (0: none)
+    QString baseNode;
+
+    static QString deletedColumn() { return QStringLiteral("_deleted"); }
+    bool isDelete() const { return col == deletedColumn(); }
+
+    /// TRUE if this version is newer than (hlc, node).
+    bool isNewerThan(qint64 otherHlc, const QString &otherNode) const {
+        return hlc != otherHlc ? hlc > otherHlc : node > otherNode;
+    }
+
+    /// TRUE if the editor had seen version (hlc, node) when making this edit.
+    bool isBasedOn(qint64 otherHlc, const QString &otherNode) const {
+        return baseHlc == otherHlc && baseNode == otherNode;
+    }
+};
+
+/// Two edits to one field made without either seeing the other
+/**
+  Reported by the node that notices: the newer edit won, the other value is gone.
+  On a device, `remoteWon` TRUE means one of this device's edits was replaced.
+  Qivot's automatic `createdAt` / `updatedAt` fields are never reported: they
+  change on every save, so they'd "conflict" whenever anything else did.
+ */
+struct QiSyncConflict {
+    QString table;
+    QString pk;
+    QString col;
+    QVariant localValue;    ///< the value this node had
+    QVariant remoteValue;   ///< the incoming value
+    bool remoteWon = false; ///< TRUE if the incoming value replaced the local one
+};
+
+/// The result of QiSyncReplica::apply()
+struct QiSyncApplyResult {
+    bool ok = false;
+    int accepted = 0;       ///< changes that were newer and stored
+    int ignored = 0;        ///< changes that lost, were known, or hit a deleted record
+    QString error;          ///< on failure: protocol error code (unknown_table, ...)
+    QString message;        ///< on failure: details
+    QList<QiSyncConflict> conflicts;
+};
+
+/// One node's copy of the synced data: change capture, versions and merging
+/**
+  The engine under QiSync (on a device) and QiSyncHub (on a server). It keeps
+  the bookkeeping tables, installs the triggers that record every write to a
+  synced table, hands out changes, and merges incoming ones field by field.
+  See docs/sync-design.md.
+
+  A synced model needs a single string primary key (QI_DECLARE_MODEL_NOID with
+  QiPrimary), filled with qiUlid().
+
+\code
+    QiSyncReplica replica(connection);
+    replica.addModel<Note>();
+    if (!replica.install())
+        qWarning() << replica.lastError();
+\endcode
+
+  SQLite only. Not thread-safe: use one replica per connection and thread.
+ */
+class QiSyncReplica {
+public:
+    explicit QiSyncReplica(QiConnection connection = QiConnection::defaultConnection());
+
+    /// Sync this model. Call before install(). FALSE if its key isn't a single
+    /// string primary key (see lastError()).
+    bool addModel(QiModelMetaInfo *metaInfo);
+
+    template <typename T>
+    bool addModel() { return addModel(qiMetaInfo<T>()); }
+
+    /// The synced table names, in the order they were added.
+    QStringList tables() const;
+
+    /// The synced columns of a table (primary key excluded); empty if not synced.
+    QStringList columns(const QString &table) const;
+
+    /// What is synced, as JSON, for a server that isn't built with Qivot:
+    /** {"protocol": 1, "tables": {"note": {"key": "noteId", "columns": [...],
+        "parents": {"column": "parent_table"}}}}. `parents` lists foreign keys
+        to other synced tables. */
+    QJsonObject schema() const;
+
+    /// Create the bookkeeping tables and the triggers. Safe to call again.
+    /** The model tables must already exist (QiConnection::createTables()). */
+    bool install();
+
+    /// This node's id: a ULID made on first install() and kept in the database.
+    QString nodeId();
+
+    /// This node's current clock (the last HLC stamp it issued or saw).
+    qint64 clock();
+
+    /// The highest sequence number this node has given a change.
+    qint64 lastSeq();
+
+    /// Changes with a sequence number above `afterSeq`, oldest first.
+    /**
+      Each record touched is returned whole: every synced field with its current
+      value and version, or just the delete for a deleted record.
+
+      @param onlyNode If not empty, only edits made by this node (a device's push).
+      @param exceptNode If not empty, leave out edits made by this node (a pull).
+      @param limit At most about this many sequence numbers (<= 0: no limit).
+      @param cursor Set to the highest sequence number covered.
+      @param more Set to TRUE if changes beyond `cursor` remain.
+      @param ok Set to FALSE if reading failed (see lastError()).
+     */
+    QList<QiSyncChange> changesSince(qint64 afterSeq,
+                                     const QString &onlyNode = QString(),
+                                     const QString &exceptNode = QString(),
+                                     int limit = 0,
+                                     qint64 *cursor = nullptr,
+                                     bool *more = nullptr,
+                                     bool *ok = nullptr);
+
+    /// Merge incoming changes into the tables, in one transaction.
+    /**
+      Per field, the newer version wins; a delete is final. Each stored change
+      gets this node's next sequence number. Qivot's change hooks are told about
+      every record touched, so live models refresh. Foreign keys are checked at
+      the end, so a child may arrive before its parent; a record whose parent
+      has been deleted is deleted too, and that delete is recorded here.
+     */
+    QiSyncApplyResult apply(const QList<QiSyncChange> &changes);
+
+    /// On a device: the sequence number of the last own edit the server has.
+    /**
+      Edits above it are unsynced. Successive unsynced edits to a field keep
+      the base of the first, so the server sees what this device last saw.
+      A server never sets it: everything it records is already shared.
+     */
+    qint64 pushedSeq();
+    bool setPushedSeq(qint64 seq);
+
+    /// Move this node's clock up to at least `hlc` (e.g. the server's clock).
+    bool observeClock(qint64 hlc);
+
+    /// A value kept in the bookkeeping state table ("" if unset).
+    QString state(const QString &key);
+    bool setState(const QString &key, const QString &value);
+
+    /// Shift this node's clock by `ms` milliseconds. For testing clock skew.
+    bool setClockOffset(qint64 ms);
+
+    /// What went wrong in the last call that returned FALSE or failed.
+    QString lastError() const;
+
+private:
+    struct ForeignKey {
+        QString column;
+        QString parentTable;
+    };
+    struct Table {
+        QString name;
+        QString pk;
+        QStringList columns;
+        QList<ForeignKey> foreignKeys;   ///< to other synced or unsynced tables
+    };
+
+    QList<QiSyncChange> recordChanges(const Table &t, const QString &pk, bool *ok);
+    qint64 nextLocalStamp(qint64 atLeast);
+    bool resolveOrphans(qint64 *seq, qint64 *stamp, QList<QiChange> *notifications,
+                        QString *error);
+
+    bool exec(const QString &sql, const QVariantList &binds = QVariantList(),
+              QSqlQuery *out = nullptr);
+    bool installTriggers(const Table &table);
+    const Table *table(const QString &name) const;
+    bool fail(const QString &message);
+
+    QiConnection m_connection;
+    QList<Table> m_tables;
+    QString m_nodeId;
+    QString m_lastError;
+};
+
+#endif // QiSYNCREPLICA_H
+
+// ---- src/qisynchub.h ---------------------------------------------
+#ifndef QiSYNCHUB_H
+#define QiSYNCHUB_H
+
+#include <QJsonObject>
+#include <QString>
+#include <functional>
+
+/// An HTTP-shaped reply: a status code and a JSON body
+struct QiSyncResponse {
+    int status = 200;       ///< 0 if the request never reached a server
+    QJsonObject body;
+
+    bool ok() const { return status >= 200 && status < 300; }
+    QString error() const { return body.value(QStringLiteral("error")).toString(); }
+    QString message() const { return body.value(QStringLiteral("message")).toString(); }
+};
+
+/// The server's side of sync, without the HTTP (see docs/sync-protocol.md)
+/**
+  Holds the server's replica and answers push and pull requests. QiSyncServer
+  serves one over HTTP; tests and other hosts can call it directly.
+
+\code
+    QiSyncHub hub(connection);
+    hub.addModel<Note>();
+    hub.install();
+
+    QiSyncResponse r = hub.push(requestJson);      // POST {base}/push
+    QiSyncResponse p = hub.pull("0", deviceId);    // GET  {base}/pull?since=0&node=...
+\endcode
+
+  Not thread-safe: call it from the thread that owns its connection.
+ */
+class QiSyncHub {
+public:
+    explicit QiSyncHub(QiConnection connection = QiConnection::defaultConnection());
+
+    bool addModel(QiModelMetaInfo *metaInfo) { return m_replica.addModel(metaInfo); }
+
+    template <typename T>
+    bool addModel() { return m_replica.addModel<T>(); }
+
+    /// Create the bookkeeping tables and triggers (the model tables must exist).
+    bool install() { return m_replica.install(); }
+
+    /// The engine underneath, e.g. for the server's own node id or clock.
+    QiSyncReplica &replica() { return m_replica; }
+
+    /// The page size when a pull doesn't ask (default 1000), and the most a
+    /// pull may ask for (default 10000).
+    void setPageLimit(int defaultLimit, int maxLimit = 10000);
+
+    /// Told about conflicts the server notices while merging pushes.
+    void setConflictHandler(std::function<void(const QiSyncConflict &)> handler);
+
+    /// POST {base}/push with this JSON body.
+    QiSyncResponse push(const QJsonObject &request);
+
+    /// GET {base}/pull?since=&node=&limit=, with the query values as given.
+    QiSyncResponse pull(const QString &since, const QString &node,
+                        const QString &limit = QString());
+
+private:
+    QiSyncReplica m_replica;
+    int m_defaultLimit = 1000;
+    int m_maxLimit = 10000;
+    std::function<void(const QiSyncConflict &)> m_onConflict;
+};
+
+#endif // QiSYNCHUB_H
+
+// ---- src/qisyncwire.h --------------------------------------------
+#ifndef QiSYNCWIRE_H
+#define QiSYNCWIRE_H
+
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QJsonValue>
+#include <QList>
+#include <QString>
+#include <QVariant>
+
+/// The JSON form of sync messages (docs/sync-protocol.md)
+namespace QiSyncWire {
+
+/// The protocol version this build speaks.
+const int protocolVersion = 1;
+
+/// A stored SQL value as JSON: null, string, number, true/false,
+/// {"$int": "..."} for integers beyond 2^53, {"$bytes": "<base64>"}.
+QJsonValue encodeValue(const QVariant &value);
+
+/// The reverse of encodeValue(). FALSE (with `error` set) for malformed input.
+bool decodeValue(const QJsonValue &json, QVariant *value, QString *error);
+
+/// An HLC stamp or sequence number as a decimal string (64 bits don't fit a JSON number).
+QString encodeNumber(qint64 value);
+
+/// Accepts a decimal string or a JSON integer. FALSE if neither, or negative.
+bool decodeNumber(const QJsonValue &json, qint64 *value);
+
+QJsonObject encodeChange(const QiSyncChange &change);
+
+/// `defaultNode` fills in a change's node when it has none (a push may omit it).
+bool decodeChange(const QJsonObject &json, QiSyncChange *change, QString *error,
+                  const QString &defaultNode = QString());
+
+QJsonArray encodeChanges(const QList<QiSyncChange> &changes);
+bool decodeChanges(const QJsonArray &json, QList<QiSyncChange> *changes, QString *error,
+                   const QString &defaultNode = QString());
+
+/// {"protocol": 1, "error": code, "message": message}
+QJsonObject errorBody(const QString &code, const QString &message);
+
+} // namespace QiSyncWire
+
+#endif // QiSYNCWIRE_H
+
 // ---- src/qitransaction.h -----------------------------------------
 #ifndef QiTRANSACTION_H
 #define QiTRANSACTION_H
@@ -6605,6 +6925,42 @@ private:
 };
 
 #endif // QiTRANSACTION_H
+
+// ---- src/qiulid.h ------------------------------------------------
+#ifndef QiULID_H
+#define QiULID_H
+
+#include <QString>
+#include <QtGlobal>
+
+/// A new ULID: a unique id that sorts by creation time
+/**
+  26 characters of Crockford base32 (`01JD3Q7Z8X5V0K2M4N6P8R0T2V`): 48 bits of
+  milliseconds since 1970, then 80 random bits from the system's secure random
+  source. Use it to fill a string primary key, so records created offline on
+  different devices never collide:
+
+\code
+    Note n;
+    n.noteId = qiUlid();
+    n.save();
+\endcode
+
+  Ids made in this process sort in the order they were made, even within one
+  millisecond: the random part then counts up instead of being redrawn.
+
+  @threadsafe
+ */
+QString qiUlid();
+
+/// The ULID for a given time, with fresh random bits (for tests and backfills).
+QString qiUlid(qint64 msecsSinceEpoch);
+
+/// The creation time stored in a ULID, in milliseconds since 1970, or -1 if
+/// `ulid` is not a valid ULID.
+qint64 qiUlidTime(const QString &ulid);
+
+#endif // QiULID_H
 
 #endif // QIVOT_HPP
 
@@ -13982,6 +14338,1243 @@ QiStream& QiStream::operator>> (QDateTime& target) {
     read(v);
     target = v.toDateTime();
     return (*this);
+}
+
+// ---- src/qisynchub.cpp -------------------------------------------
+#include <QJsonArray>
+
+namespace {
+
+QiSyncResponse qiSyncError(int status, const QString &code, const QString &message) {
+    QiSyncResponse r;
+    r.status = status;
+    r.body = QiSyncWire::errorBody(code, message);
+    return r;
+}
+
+/// 409 unless the request speaks our protocol version.
+bool qiSyncProtocolOk(const QJsonObject &request, QiSyncResponse *error) {
+    const QJsonValue v = request.value(QStringLiteral("protocol"));
+    if (v.isDouble() && v.toInt() == QiSyncWire::protocolVersion)
+        return true;
+    *error = qiSyncError(409, QStringLiteral("protocol_mismatch"),
+                         QStringLiteral("this server speaks sync protocol %1").arg(QiSyncWire::protocolVersion));
+    return false;
+}
+
+} // namespace
+
+QiSyncHub::QiSyncHub(QiConnection connection) : m_replica(connection) {
+}
+
+void QiSyncHub::setPageLimit(int defaultLimit, int maxLimit) {
+    m_maxLimit = qMax(1, maxLimit);
+    m_defaultLimit = qBound(1, defaultLimit, m_maxLimit);
+}
+
+void QiSyncHub::setConflictHandler(std::function<void(const QiSyncConflict &)> handler) {
+    m_onConflict = std::move(handler);
+}
+
+QiSyncResponse QiSyncHub::push(const QJsonObject &request) {
+    QiSyncResponse error;
+    if (!qiSyncProtocolOk(request, &error))
+        return error;
+    const QJsonValue node = request.value(QStringLiteral("node"));
+    if (!node.isString() || node.toString().isEmpty())
+        return qiSyncError(400, QStringLiteral("bad_request"), QStringLiteral("a push needs \"node\""));
+    const QJsonValue changes = request.value(QStringLiteral("changes"));
+    if (!changes.isArray())
+        return qiSyncError(400, QStringLiteral("bad_request"), QStringLiteral("a push needs a \"changes\" array"));
+
+    QList<QiSyncChange> list;
+    QString why;
+    if (!QiSyncWire::decodeChanges(changes.toArray(), &list, &why, node.toString()))
+        return qiSyncError(400, QStringLiteral("bad_request"), why);
+
+    const QiSyncApplyResult r = m_replica.apply(list);
+    if (!r.ok) {
+        if (r.error == QLatin1String("unknown_table") || r.error == QLatin1String("unknown_column"))
+            return qiSyncError(422, r.error, r.message);
+        if (r.error == QLatin1String("bad_request"))
+            return qiSyncError(400, r.error, r.message);
+        // A record that breaks a constraint (a missing parent, a NOT NULL):
+        // sending it again won't help.
+        return qiSyncError(422, QStringLiteral("invalid_data"), r.message);
+    }
+    if (m_onConflict) {
+        for (const QiSyncConflict &c : r.conflicts)
+            m_onConflict(c);
+    }
+
+    QiSyncResponse ok;
+    ok.body.insert(QStringLiteral("protocol"), QiSyncWire::protocolVersion);
+    ok.body.insert(QStringLiteral("accepted"), r.accepted);
+    ok.body.insert(QStringLiteral("ignored"), r.ignored);
+    ok.body.insert(QStringLiteral("hlc"), QiSyncWire::encodeNumber(m_replica.clock()));
+    return ok;
+}
+
+QiSyncResponse QiSyncHub::pull(const QString &since, const QString &node, const QString &limit) {
+    qint64 after = 0;
+    if (!since.isEmpty() && !QiSyncWire::decodeNumber(QJsonValue(since), &after))
+        return qiSyncError(400, QStringLiteral("bad_request"), QStringLiteral("\"since\" must be a decimal number"));
+    if (node.isEmpty())
+        return qiSyncError(400, QStringLiteral("bad_request"), QStringLiteral("a pull needs \"node\""));
+    int pageLimit = m_defaultLimit;
+    if (!limit.isEmpty()) {
+        bool ok = false;
+        pageLimit = limit.toInt(&ok);
+        if (!ok || pageLimit < 1)
+            return qiSyncError(400, QStringLiteral("bad_request"), QStringLiteral("\"limit\" must be a positive number"));
+        pageLimit = qMin(pageLimit, m_maxLimit);
+    }
+
+    qint64 cursor = after;
+    bool more = false, read = false;
+    const QList<QiSyncChange> changes =
+        m_replica.changesSince(after, QString(), node, pageLimit, &cursor, &more, &read);
+    if (!read)
+        return qiSyncError(500, QStringLiteral("server_error"), m_replica.lastError());
+
+    QiSyncResponse ok;
+    ok.body.insert(QStringLiteral("protocol"), QiSyncWire::protocolVersion);
+    ok.body.insert(QStringLiteral("changes"), QiSyncWire::encodeChanges(changes));
+    ok.body.insert(QStringLiteral("cursor"), QiSyncWire::encodeNumber(cursor));
+    ok.body.insert(QStringLiteral("more"), more);
+    ok.body.insert(QStringLiteral("hlc"), QiSyncWire::encodeNumber(m_replica.clock()));
+    return ok;
+}
+
+// ---- src/qisyncreplica.cpp ---------------------------------------
+#include <QJsonArray>
+#include <QSet>
+#include <functional>
+#include <QSqlError>
+#include <QSqlQuery>
+#include <QSqlRecord>
+
+namespace {
+
+QString qiSyncQuote(const QString &identifier) {
+    QString q = identifier;
+    q.replace(QLatin1Char('"'), QLatin1String("\"\""));
+    return QLatin1Char('"') + q + QLatin1Char('"');
+}
+
+QString qiSyncLiteral(const QString &text) {
+    QString q = text;
+    q.replace(QLatin1Char('\''), QLatin1String("''"));
+    return QLatin1Char('\'') + q + QLatin1Char('\'');
+}
+
+/// Milliseconds since 1970 as SQLite sees "now", shifted by the test offset.
+const char *const qiSyncNowMs =
+    "(CAST((julianday('now') - 2440587.5) * 86400000.0 AS INTEGER) + \"offset\")";
+
+/// Advance the clock and the sequence: one new stamp for one write.
+/** HLC = max(last + 1, now_ms << 16). */
+QString qiSyncStampSql() {
+    return QStringLiteral("UPDATE qivot_sync_clock SET hlc = max(hlc + 1, %1 * 65536), "
+                          "seq = seq + 1 WHERE id = 1;").arg(QString::fromLatin1(qiSyncNowMs));
+}
+
+/// "Unsynced": a field this node wrote that the server doesn't have yet. On a
+/// server ('pushed' unset) nothing is.
+const char *const qiSyncPushedSql =
+    "COALESCE((SELECT CAST(value AS INTEGER) FROM qivot_sync_state WHERE key = 'pushed'), "
+    "9223372036854775807)";
+
+/// Record the fields listed by `columnsSelect` (rows with a `col` column) with
+/// the stamp just taken. A field's base becomes the version it replaces, unless
+/// that version is this node's own unsynced edit: then the earlier base stays,
+/// so the server learns what this node last saw from elsewhere.
+QString qiSyncRecordSql(const QString &table, const QString &pkExpr, const QString &columnsSelect) {
+    const QString unsyncedOwn = QStringLiteral(
+        "qivot_sync_fields.node = excluded.node AND qivot_sync_fields.seq > %1")
+        .arg(QString::fromLatin1(qiSyncPushedSql));
+    return QStringLiteral(
+        "INSERT INTO qivot_sync_fields (tbl, pk, col, hlc, node, seq) "
+        "SELECT %1, %2, x.col, c.hlc, (SELECT value FROM qivot_sync_state WHERE key = 'node'), c.seq "
+        "FROM qivot_sync_clock c, (%3) x WHERE c.id = 1 "
+        "ON CONFLICT (tbl, pk, col) DO UPDATE SET "
+        "base_hlc = CASE WHEN %4 THEN qivot_sync_fields.base_hlc ELSE qivot_sync_fields.hlc END, "
+        "base_node = CASE WHEN %4 THEN qivot_sync_fields.base_node ELSE qivot_sync_fields.node END, "
+        "hlc = excluded.hlc, node = excluded.node, seq = excluded.seq;")
+        .arg(qiSyncLiteral(table), pkExpr, columnsSelect, unsyncedOwn);
+}
+
+const char *const qiSyncNotApplying =
+    "(SELECT applying FROM qivot_sync_clock WHERE id = 1) = 0";
+
+struct QiSyncVersion {
+    qint64 hlc = 0;
+    QString node;
+    qint64 seq = 0;
+    qint64 baseHlc = 0;
+    QString baseNode;
+
+    bool same(const QiSyncChange &c) const { return hlc == c.hlc && node == c.node; }
+    bool basedOn(const QiSyncChange &c) const { return baseHlc == c.hlc && baseNode == c.node; }
+};
+
+QString qiSyncRecordKey(const QString &table, const QString &pk) {
+    return table + QLatin1Char('\x1f') + pk;
+}
+
+} // namespace
+
+QiSyncReplica::QiSyncReplica(QiConnection connection) : m_connection(connection) {
+}
+
+bool QiSyncReplica::fail(const QString &message) {
+    m_lastError = message;
+    return false;
+}
+
+QString QiSyncReplica::lastError() const {
+    return m_lastError;
+}
+
+bool QiSyncReplica::exec(const QString &sql, const QVariantList &binds, QSqlQuery *out) {
+    QSqlQuery q = m_connection.query();
+    if (!q.prepare(sql))
+        return fail(QStringLiteral("%1 [%2]").arg(q.lastError().text(), sql));
+    for (const QVariant &v : binds)
+        q.addBindValue(v);
+    if (!q.exec())
+        return fail(QStringLiteral("%1 [%2]").arg(q.lastError().text(), sql));
+    if (out)
+        *out = q;
+    return true;
+}
+
+bool QiSyncReplica::addModel(QiModelMetaInfo *metaInfo) {
+    if (!metaInfo)
+        return fail(QStringLiteral("addModel: no model"));
+    const QString name = metaInfo->name();
+    if (table(name))
+        return fail(QStringLiteral("addModel: %1 is already synced").arg(name));
+
+    const QStringList keys = metaInfo->primaryKeyFields();
+    if (keys.size() != 1)
+        return fail(QStringLiteral("%1: a synced model needs exactly one primary key field "
+                                   "(QI_DECLARE_MODEL_NOID with QiPrimary)").arg(name));
+    Table t;
+    t.name = name;
+    t.pk = keys.first();
+    for (int i = 0; i < metaInfo->size(); ++i) {
+        const QiModelMetaInfoField *f = metaInfo->at(i);
+        if (f->name == t.pk) {
+            if (f->type != QMetaType::QString)
+                return fail(QStringLiteral("%1.%2: a synced model's primary key must be a string "
+                                           "(fill it with qiUlid())").arg(name, f->name));
+            continue;
+        }
+        t.columns << f->name;
+        QiClause clause = f->clause;                     // copy: flag() is non-const
+        if (clause.testFlag(QiClause::FOREIGN_KEY)) {
+            auto *parent = static_cast<QiModelMetaInfo *>(clause.flag(QiClause::FOREIGN_KEY).value<void *>());
+            if (parent)
+                t.foreignKeys << ForeignKey{ f->name, parent->name() };
+        }
+    }
+    if (t.columns.isEmpty())
+        return fail(QStringLiteral("%1: a synced model needs at least one field besides its key").arg(name));
+    m_tables << t;
+    return true;
+}
+
+QStringList QiSyncReplica::tables() const {
+    QStringList names;
+    for (const Table &t : m_tables)
+        names << t.name;
+    return names;
+}
+
+QStringList QiSyncReplica::columns(const QString &name) const {
+    const Table *t = table(name);
+    return t ? t->columns : QStringList();
+}
+
+QJsonObject QiSyncReplica::schema() const {
+    QJsonObject tables;
+    for (const Table &t : m_tables) {
+        QJsonObject parents;
+        for (const ForeignKey &fk : t.foreignKeys) {
+            if (table(fk.parentTable))
+                parents.insert(fk.column, fk.parentTable);
+        }
+        QJsonObject entry;
+        entry.insert(QStringLiteral("key"), t.pk);
+        entry.insert(QStringLiteral("columns"), QJsonArray::fromStringList(t.columns));
+        entry.insert(QStringLiteral("parents"), parents);
+        tables.insert(t.name, entry);
+    }
+    QJsonObject out;
+    out.insert(QStringLiteral("protocol"), 1);
+    out.insert(QStringLiteral("tables"), tables);
+    return out;
+}
+
+const QiSyncReplica::Table *QiSyncReplica::table(const QString &name) const {
+    for (const Table &t : m_tables) {
+        if (t.name == name)
+            return &t;
+    }
+    return nullptr;
+}
+
+bool QiSyncReplica::install() {
+    QiTransaction tx(m_connection);
+    const char *const ddl[] = {
+        "CREATE TABLE IF NOT EXISTS qivot_sync_state (key TEXT PRIMARY KEY, value TEXT)",
+        "CREATE TABLE IF NOT EXISTS qivot_sync_clock ("
+        " id INTEGER PRIMARY KEY CHECK (id = 1),"
+        " hlc INTEGER NOT NULL DEFAULT 0,"
+        " seq INTEGER NOT NULL DEFAULT 0,"
+        " applying INTEGER NOT NULL DEFAULT 0,"
+        " \"offset\" INTEGER NOT NULL DEFAULT 0)",
+        "INSERT OR IGNORE INTO qivot_sync_clock (id) VALUES (1)",
+        "UPDATE qivot_sync_clock SET applying = 0 WHERE id = 1",
+        "CREATE TABLE IF NOT EXISTS qivot_sync_fields ("
+        " tbl TEXT NOT NULL, pk TEXT NOT NULL, col TEXT NOT NULL,"
+        " hlc INTEGER NOT NULL, node TEXT NOT NULL, seq INTEGER NOT NULL,"
+        " base_hlc INTEGER, base_node TEXT,"
+        " PRIMARY KEY (tbl, pk, col)) WITHOUT ROWID",
+        "CREATE INDEX IF NOT EXISTS qivot_sync_fields_seq ON qivot_sync_fields (seq)",
+    };
+    for (const char *sql : ddl) {
+        if (!exec(QString::fromLatin1(sql)))
+            return false;
+    }
+    if (!exec(QStringLiteral("INSERT OR IGNORE INTO qivot_sync_state (key, value) VALUES ('node', ?)"),
+              { qiUlid() }))
+        return false;
+    for (const Table &t : m_tables) {
+        if (!installTriggers(t))
+            return false;
+    }
+    if (!tx.commit())
+        return fail(QStringLiteral("install: commit failed: %1").arg(m_connection.lastError().text()));
+    m_nodeId.clear();
+    return !nodeId().isEmpty();
+}
+
+bool QiSyncReplica::installTriggers(const Table &t) {
+    const QString T = qiSyncQuote(t.name);
+    const QString P = qiSyncQuote(t.pk);
+    const QString prefix = QStringLiteral("qivot_sync_") + t.name;
+
+    QStringList all, changed, anyChanged;
+    for (const QString &c : t.columns) {
+        all << QStringLiteral("SELECT %1 AS col").arg(qiSyncLiteral(c));
+        const QString diff = QStringLiteral("OLD.%1 IS NOT NEW.%1").arg(qiSyncQuote(c));
+        changed << QStringLiteral("SELECT %1 AS col WHERE %2").arg(qiSyncLiteral(c), diff);
+        anyChanged << diff;
+    }
+
+    const QString stamp = qiSyncStampSql();
+    const QString notApplying = QString::fromLatin1(qiSyncNotApplying);
+    const QStringList statements = {
+        // Replace the triggers, so a changed column list takes effect.
+        QStringLiteral("DROP TRIGGER IF EXISTS %1").arg(qiSyncQuote(prefix + "_ai")),
+        QStringLiteral("DROP TRIGGER IF EXISTS %1").arg(qiSyncQuote(prefix + "_au")),
+        QStringLiteral("DROP TRIGGER IF EXISTS %1").arg(qiSyncQuote(prefix + "_ad")),
+        QStringLiteral("DROP TRIGGER IF EXISTS %1").arg(qiSyncQuote(prefix + "_bu")),
+
+        QStringLiteral("CREATE TRIGGER %1 AFTER INSERT ON %2 WHEN %3 BEGIN %4 %5 END")
+            .arg(qiSyncQuote(prefix + "_ai"), T, notApplying, stamp,
+                 qiSyncRecordSql(t.name, "NEW." + P, all.join(" UNION ALL "))),
+
+        QStringLiteral("CREATE TRIGGER %1 AFTER UPDATE ON %2 WHEN %3 AND (%4) BEGIN %5 %6 END")
+            .arg(qiSyncQuote(prefix + "_au"), T, notApplying, anyChanged.join(" OR "), stamp,
+                 qiSyncRecordSql(t.name, "NEW." + P, changed.join(" UNION ALL "))),
+
+        QStringLiteral("CREATE TRIGGER %1 AFTER DELETE ON %2 WHEN %3 BEGIN %4 %5 END")
+            .arg(qiSyncQuote(prefix + "_ad"), T, notApplying, stamp,
+                 qiSyncRecordSql(t.name, "OLD." + P,
+                                 QStringLiteral("SELECT %1 AS col").arg(qiSyncLiteral(QiSyncChange::deletedColumn())))),
+
+        // Other nodes find a record by its key, so the key can't change.
+        QStringLiteral("CREATE TRIGGER %1 BEFORE UPDATE OF %2 ON %3 WHEN OLD.%2 IS NOT NEW.%2 "
+                       "BEGIN SELECT RAISE(ABORT, 'qivot sync: the primary key of a synced record cannot change'); END")
+            .arg(qiSyncQuote(prefix + "_bu"), P, T),
+    };
+    for (const QString &sql : statements) {
+        if (!exec(sql))
+            return false;
+    }
+    return true;
+}
+
+QString QiSyncReplica::nodeId() {
+    if (m_nodeId.isEmpty())
+        m_nodeId = state(QStringLiteral("node"));
+    return m_nodeId;
+}
+
+QString QiSyncReplica::state(const QString &key) {
+    QSqlQuery q;
+    if (!exec(QStringLiteral("SELECT value FROM qivot_sync_state WHERE key = ?"), { key }, &q))
+        return QString();
+    return q.next() ? q.value(0).toString() : QString();
+}
+
+bool QiSyncReplica::setState(const QString &key, const QString &value) {
+    return exec(QStringLiteral("INSERT INTO qivot_sync_state (key, value) VALUES (?, ?) "
+                               "ON CONFLICT (key) DO UPDATE SET value = excluded.value"),
+                { key, value });
+}
+
+qint64 QiSyncReplica::pushedSeq() {
+    return state(QStringLiteral("pushed")).toLongLong();
+}
+
+bool QiSyncReplica::setPushedSeq(qint64 seq) {
+    return setState(QStringLiteral("pushed"), QString::number(seq));
+}
+
+qint64 QiSyncReplica::clock() {
+    QSqlQuery q;
+    if (!exec(QStringLiteral("SELECT hlc FROM qivot_sync_clock WHERE id = 1"), {}, &q) || !q.next())
+        return 0;
+    return q.value(0).toLongLong();
+}
+
+qint64 QiSyncReplica::lastSeq() {
+    QSqlQuery q;
+    if (!exec(QStringLiteral("SELECT seq FROM qivot_sync_clock WHERE id = 1"), {}, &q) || !q.next())
+        return 0;
+    return q.value(0).toLongLong();
+}
+
+bool QiSyncReplica::observeClock(qint64 hlc) {
+    return exec(QStringLiteral("UPDATE qivot_sync_clock SET hlc = max(hlc, ?) WHERE id = 1"),
+                { QVariant(hlc) });
+}
+
+bool QiSyncReplica::setClockOffset(qint64 ms) {
+    return exec(QStringLiteral("UPDATE qivot_sync_clock SET \"offset\" = ? WHERE id = 1"),
+                { QVariant(ms) });
+}
+
+qint64 QiSyncReplica::nextLocalStamp(qint64 atLeast) {
+    QSqlQuery q;
+    if (!exec(QStringLiteral("SELECT max(max(hlc, ?) + 1, %1 * 65536) FROM qivot_sync_clock WHERE id = 1")
+                  .arg(QString::fromLatin1(qiSyncNowMs)),
+              { QVariant(atLeast) }, &q) || !q.next())
+        return atLeast + 1;
+    return q.value(0).toLongLong();
+}
+
+QList<QiSyncChange> QiSyncReplica::recordChanges(const Table &t, const QString &pk, bool *ok) {
+    QList<QiSyncChange> out;
+    *ok = false;
+    QSqlQuery v;
+    if (!exec(QStringLiteral("SELECT col, hlc, node, base_hlc, base_node FROM qivot_sync_fields "
+                             "WHERE tbl = ? AND pk = ?"), { t.name, pk }, &v))
+        return out;
+    QHash<QString, QiSyncChange> versions;
+    while (v.next()) {
+        QiSyncChange c;
+        c.table = t.name; c.pk = pk; c.col = v.value(0).toString();
+        c.hlc = v.value(1).toLongLong(); c.node = v.value(2).toString();
+        c.baseHlc = v.value(3).toLongLong(); c.baseNode = v.value(4).toString();
+        versions.insert(c.col, c);
+    }
+    *ok = true;
+
+    const auto del = versions.constFind(QiSyncChange::deletedColumn());
+    if (del != versions.constEnd()) {
+        QiSyncChange c = *del;
+        c.value = true;
+        out << c;
+        return out;
+    }
+
+    QStringList cols;
+    for (const QString &c : t.columns)
+        cols << qiSyncQuote(c);
+    QSqlQuery row;
+    if (!exec(QStringLiteral("SELECT %1 FROM %2 WHERE %3 = ?")
+                  .arg(cols.join(", "), qiSyncQuote(t.name), qiSyncQuote(t.pk)),
+              { pk }, &row)) {
+        *ok = false;
+        return out;
+    }
+    if (!row.next())
+        return out;                                     // gone without a tombstone: nothing to send
+    for (int i = 0; i < t.columns.size(); ++i) {
+        const auto ver = versions.constFind(t.columns.at(i));
+        if (ver == versions.constEnd())
+            continue;                                   // never recorded: not synced yet
+        QiSyncChange c = *ver;
+        c.value = row.value(i);
+        out << c;
+    }
+    return out;
+}
+
+QList<QiSyncChange> QiSyncReplica::changesSince(qint64 afterSeq, const QString &onlyNode,
+                                                const QString &exceptNode, int limit,
+                                                qint64 *cursor, bool *more, bool *success) {
+    QList<QiSyncChange> out;
+    if (cursor) *cursor = afterSeq;
+    if (more) *more = false;
+    if (success) *success = false;
+
+    // One read transaction, so the records and the cursor agree.
+    QiTransaction tx(m_connection);
+
+    QString filter = QStringLiteral("seq > ?");
+    QVariantList binds{ QVariant(afterSeq) };
+    if (!onlyNode.isEmpty()) { filter += QStringLiteral(" AND node = ?");  binds << onlyNode; }
+    if (!exceptNode.isEmpty()) { filter += QStringLiteral(" AND node <> ?"); binds << exceptNode; }
+
+    QString sql = QStringLiteral("SELECT tbl, pk, seq FROM qivot_sync_fields WHERE %1 ORDER BY seq").arg(filter);
+    QVariantList pageBinds = binds;
+    if (limit > 0) {
+        sql += QStringLiteral(" LIMIT ?");
+        pageBinds << limit;
+    }
+    QSqlQuery q;
+    if (!exec(sql, pageBinds, &q))
+        return out;
+
+    QList<QPair<QString, QString>> records;            // in first-touched order
+    QSet<QString> listed;
+    qint64 last = afterSeq;
+    int rows = 0;
+    while (q.next()) {
+        ++rows;
+        const QString tbl = q.value(0).toString();
+        const QString pk = q.value(1).toString();
+        last = qMax(last, q.value(2).toLongLong());
+        if (!listed.contains(qiSyncRecordKey(tbl, pk))) {
+            listed.insert(qiSyncRecordKey(tbl, pk));
+            records << qMakePair(tbl, pk);
+        }
+    }
+
+    bool remaining = false;
+    if (limit > 0 && rows == limit) {
+        QSqlQuery m;
+        QVariantList moreBinds = binds;
+        moreBinds[0] = QVariant(last);
+        if (exec(QStringLiteral("SELECT 1 FROM qivot_sync_fields WHERE %1 LIMIT 1").arg(filter), moreBinds, &m))
+            remaining = m.next();
+    }
+    // With nothing left to send, a pull's cursor moves past changes it skipped
+    // (the requester's own), so the next pull starts from here.
+    if (!remaining && onlyNode.isEmpty())
+        last = qMax(last, lastSeq());
+
+    // Each record goes out whole, after the records it points at (so a page
+    // never holds a child without its parent).
+    QSet<QString> emitted;
+    bool ok = true;
+    std::function<void(const QString &, const QString &)> emitRecord =
+        [&](const QString &tbl, const QString &pk) {
+        if (!ok || emitted.contains(qiSyncRecordKey(tbl, pk)))
+            return;
+        emitted.insert(qiSyncRecordKey(tbl, pk));
+        const Table *t = table(tbl);
+        if (!t)
+            return;                                     // no longer synced here
+        const QList<QiSyncChange> changes = recordChanges(*t, pk, &ok);
+        for (const ForeignKey &fk : t->foreignKeys) {
+            if (!table(fk.parentTable))
+                continue;
+            for (const QiSyncChange &c : changes) {
+                if (c.col == fk.column && !c.value.isNull())
+                    emitRecord(fk.parentTable, c.value.toString());
+            }
+        }
+        out << changes;
+    };
+    for (const auto &rec : records)
+        emitRecord(rec.first, rec.second);
+    if (!ok)
+        return QList<QiSyncChange>();
+    tx.commit();
+
+    if (cursor) *cursor = last;
+    if (more) *more = remaining;
+    if (success) *success = true;
+    return out;
+}
+
+bool QiSyncReplica::resolveOrphans(qint64 *seq, qint64 *stamp, QList<QiChange> *notifications,
+                                   QString *error) {
+    const QString self = nodeId();
+    // Each pass deletes the records whose parent is gone; that can orphan their
+    // own children (when the key has no ON DELETE CASCADE), hence the loop.
+    for (int pass = 0; pass < 64; ++pass) {
+        QSqlQuery check;
+        if (!exec(QStringLiteral("PRAGMA foreign_key_check"), {}, &check)) {
+            *error = m_lastError;
+            return false;
+        }
+        struct Orphan { QString table; qint64 rowid; int fkid; };
+        QList<Orphan> orphans;
+        while (check.next())
+            orphans << Orphan{ check.value(0).toString(),
+                               check.value(1).isNull() ? -1 : check.value(1).toLongLong(),
+                               check.value(3).toInt() };
+        if (orphans.isEmpty())
+            return true;
+
+        for (const Orphan &o : orphans) {
+            const Table *t = table(o.table);
+            if (!t || o.rowid < 0) {
+                *error = QStringLiteral("%1 points at a record that doesn't exist").arg(o.table);
+                return false;
+            }
+            QSqlQuery fkl;
+            if (!exec(QStringLiteral("PRAGMA foreign_key_list(%1)").arg(qiSyncQuote(o.table)), {}, &fkl)) {
+                *error = m_lastError;
+                return false;
+            }
+            QString fromCol, parentTable;
+            while (fkl.next()) {
+                if (fkl.value(0).toInt() == o.fkid) {
+                    parentTable = fkl.value(2).toString();
+                    fromCol = fkl.value(3).toString();
+                    break;
+                }
+            }
+            QSqlQuery row;
+            if (fromCol.isEmpty()
+                || !exec(QStringLiteral("SELECT %1, %2 FROM %3 WHERE rowid = ?")
+                             .arg(qiSyncQuote(t->pk), qiSyncQuote(fromCol), qiSyncQuote(o.table)),
+                         { QVariant(o.rowid) }, &row)) {
+                *error = m_lastError;
+                return false;
+            }
+            if (!row.next())
+                continue;                               // removed earlier in this pass
+            const QString childPk = row.value(0).toString();
+            const QVariant parentKey = row.value(1);
+
+            QSqlQuery tomb;
+            if (!exec(QStringLiteral("SELECT 1 FROM qivot_sync_fields WHERE tbl = ? AND pk = ? AND col = ?"),
+                      { parentTable, parentKey.toString(), QiSyncChange::deletedColumn() }, &tomb)) {
+                *error = m_lastError;
+                return false;
+            }
+            if (!tomb.next()) {
+                *error = QStringLiteral("%1 %2 points at %3 %4, which doesn't exist")
+                             .arg(o.table, childPk, parentTable, parentKey.toString());
+                return false;
+            }
+
+            // The parent was deleted, and deletes are final: so is this record.
+            *stamp = nextLocalStamp(*stamp);
+            ++*seq;
+            if (!exec(QStringLiteral("DELETE FROM %1 WHERE %2 = ?").arg(qiSyncQuote(o.table), qiSyncQuote(t->pk)),
+                      { childPk })
+                || !exec(QStringLiteral("DELETE FROM qivot_sync_fields WHERE tbl = ? AND pk = ?"),
+                         { o.table, childPk })
+                || !exec(QStringLiteral("INSERT INTO qivot_sync_fields (tbl, pk, col, hlc, node, seq) "
+                                        "VALUES (?, ?, ?, ?, ?, ?)"),
+                         { o.table, childPk, QiSyncChange::deletedColumn(), QVariant(*stamp), self,
+                           QVariant(*seq) })) {
+                *error = m_lastError;
+                return false;
+            }
+            *notifications << QiChange{ o.table, QiChange::Removed, childPk };
+        }
+    }
+    *error = QStringLiteral("orphaned records kept appearing");
+    return false;
+}
+
+QiSyncApplyResult QiSyncReplica::apply(const QList<QiSyncChange> &changes) {
+    QiSyncApplyResult result;
+    auto failWith = [&](const QString &code, const QString &message) {
+        QiSyncApplyResult failed;
+        failed.error = code;
+        failed.message = message;
+        m_lastError = message;
+        return failed;
+    };
+
+    // Check everything first: a batch is all or nothing.
+    for (const QiSyncChange &c : changes) {
+        const Table *t = table(c.table);
+        if (!t)
+            return failWith(QStringLiteral("unknown_table"),
+                            QStringLiteral("%1 is not synced").arg(c.table));
+        if (!c.isDelete() && !t->columns.contains(c.col))
+            return failWith(QStringLiteral("unknown_column"),
+                            QStringLiteral("%1.%2 is not synced").arg(c.table, c.col));
+        if (c.pk.isEmpty() || c.node.isEmpty())
+            return failWith(QStringLiteral("bad_request"), QStringLiteral("a change has no pk or node"));
+    }
+
+    QiTransaction tx(m_connection);
+    if (!exec(QStringLiteral("PRAGMA defer_foreign_keys = ON"))
+        || !exec(QStringLiteral("UPDATE qivot_sync_clock SET applying = 1 WHERE id = 1")))
+        return failWith(QStringLiteral("apply_failed"), m_lastError);
+
+    qint64 seq = lastSeq();
+    qint64 maxHlc = 0;
+
+    // Group by record, keeping the order records first appear in.
+    QList<QPair<QString, QString>> order;
+    QHash<QString, QList<QiSyncChange>> byRecord;
+    for (const QiSyncChange &c : changes) {
+        const QString key = qiSyncRecordKey(c.table, c.pk);
+        if (!byRecord.contains(key))
+            order << qMakePair(c.table, c.pk);
+        byRecord[key] << c;
+        maxHlc = qMax(maxHlc, c.hlc);
+    }
+
+    QList<QiChange> notifications;
+    auto conflict = [&](const Table *t, const QString &pk, const QString &col,
+                        const QVariant &local, const QVariant &remote, bool remoteWon) {
+        // Qivot stamps these on every save(): two concurrent edits always
+        // "conflict" on them, and no person chose either value. They still
+        // merge (the newer wins); they're just not worth telling anyone about.
+        if (col == QLatin1String("updatedAt") || col == QLatin1String("createdAt"))
+            return;
+        QiSyncConflict c;
+        c.table = t->name; c.pk = pk; c.col = col;
+        c.localValue = local; c.remoteValue = remote; c.remoteWon = remoteWon;
+        result.conflicts << c;
+    };
+
+    for (const auto &rec : order) {
+        const Table *t = table(rec.first);
+        const QList<QiSyncChange> incoming = byRecord.value(qiSyncRecordKey(rec.first, rec.second));
+
+        QSqlQuery v;
+        if (!exec(QStringLiteral("SELECT col, hlc, node, seq, base_hlc, base_node FROM qivot_sync_fields "
+                                 "WHERE tbl = ? AND pk = ?"), { rec.first, rec.second }, &v))
+            return failWith(QStringLiteral("apply_failed"), m_lastError);
+        QHash<QString, QiSyncVersion> local;
+        while (v.next()) {
+            QiSyncVersion ver;
+            ver.hlc = v.value(1).toLongLong();
+            ver.node = v.value(2).toString();
+            ver.seq = v.value(3).toLongLong();
+            ver.baseHlc = v.value(4).toLongLong();
+            ver.baseNode = v.value(5).toString();
+            local.insert(v.value(0).toString(), ver);
+        }
+
+        // A deleted record stays deleted. An edit made after the delete is lost.
+        const auto tomb = local.constFind(QiSyncChange::deletedColumn());
+        if (tomb != local.constEnd()) {
+            for (const QiSyncChange &c : incoming) {
+                if (!c.isDelete() && c.hlc > tomb->hlc)
+                    conflict(t, rec.second, c.col, QVariant(), c.value, false);
+            }
+            result.ignored += incoming.size();
+            continue;
+        }
+
+        // The current row, for conflict reports.
+        QHash<QString, QVariant> current;
+        bool exists = false;
+        {
+            QStringList cols;
+            for (const QString &c : t->columns)
+                cols << qiSyncQuote(c);
+            QSqlQuery row;
+            if (!exec(QStringLiteral("SELECT %1 FROM %2 WHERE %3 = ?")
+                          .arg(cols.join(", "), qiSyncQuote(t->name), qiSyncQuote(t->pk)),
+                      { rec.second }, &row))
+                return failWith(QStringLiteral("apply_failed"), m_lastError);
+            if (row.next()) {
+                exists = true;
+                for (int i = 0; i < t->columns.size(); ++i)
+                    current.insert(t->columns.at(i), row.value(i));
+            }
+        }
+
+        // An incoming delete wins over everything. Edits it can't have seen
+        // (made after it) are lost.
+        const QiSyncChange *del = nullptr;
+        for (const QiSyncChange &c : incoming) {
+            if (c.isDelete() && (!del || c.isNewerThan(del->hlc, del->node)))
+                del = &c;
+        }
+        if (del) {
+            for (const QString &col : t->columns) {
+                const auto lv = local.constFind(col);
+                if (exists && lv != local.constEnd() && lv->hlc > del->hlc)
+                    conflict(t, rec.second, col, current.value(col), QVariant(), true);
+            }
+            ++seq;
+            if (!exec(QStringLiteral("DELETE FROM %1 WHERE %2 = ?").arg(qiSyncQuote(t->name), qiSyncQuote(t->pk)),
+                      { rec.second })
+                || !exec(QStringLiteral("DELETE FROM qivot_sync_fields WHERE tbl = ? AND pk = ?"),
+                         { rec.first, rec.second })
+                || !exec(QStringLiteral("INSERT INTO qivot_sync_fields (tbl, pk, col, hlc, node, seq) "
+                                        "VALUES (?, ?, ?, ?, ?, ?)"),
+                         { rec.first, rec.second, QiSyncChange::deletedColumn(),
+                           QVariant(del->hlc), del->node, QVariant(seq) }))
+                return failWith(QStringLiteral("apply_failed"), m_lastError);
+            result.accepted += 1;
+            result.ignored += incoming.size() - 1;
+            if (exists)
+                notifications << QiChange{ t->name, QiChange::Removed, rec.second };
+            continue;
+        }
+
+        // Newest incoming version per field.
+        QHash<QString, const QiSyncChange *> newest;
+        for (const QiSyncChange &c : incoming) {
+            const QiSyncChange *&slot = newest[c.col];
+            if (!slot || c.isNewerThan(slot->hlc, slot->node))
+                slot = &c;
+        }
+        result.ignored += incoming.size() - newest.size();
+
+        QList<const QiSyncChange *> winners;
+        for (const QString &col : t->columns) {             // column order, for stable SQL
+            const QiSyncChange *c = newest.value(col);
+            if (!c)
+                continue;
+            const auto lv = local.constFind(col);
+            const bool known = lv != local.constEnd();
+            if (known && lv->same(*c)) {                    // seen it already
+                ++result.ignored;
+                continue;
+            }
+            const bool wins = !known || c->isNewerThan(lv->hlc, lv->node);
+            // Concurrent: neither edit was made having seen the other.
+            if (known && exists && lv->node != c->node) {
+                if (wins && !c->isBasedOn(lv->hlc, lv->node))
+                    conflict(t, rec.second, col, current.value(col), c->value, true);
+                else if (!wins && !lv->basedOn(*c))
+                    conflict(t, rec.second, col, current.value(col), c->value, false);
+            }
+            if (wins)
+                winners << c;
+            else
+                ++result.ignored;
+        }
+        if (winners.isEmpty())
+            continue;
+
+        QVariantList binds;
+        QString sql;
+        if (exists) {
+            QStringList sets;
+            for (const QiSyncChange *c : winners) {
+                sets << QStringLiteral("%1 = ?").arg(qiSyncQuote(c->col));
+                binds << c->value;
+            }
+            binds << rec.second;
+            sql = QStringLiteral("UPDATE %1 SET %2 WHERE %3 = ?")
+                      .arg(qiSyncQuote(t->name), sets.join(", "), qiSyncQuote(t->pk));
+        } else {
+            QStringList cols{ qiSyncQuote(t->pk) }, marks{ QStringLiteral("?") };
+            binds << rec.second;
+            for (const QiSyncChange *c : winners) {
+                cols << qiSyncQuote(c->col);
+                marks << QStringLiteral("?");
+                binds << c->value;
+            }
+            sql = QStringLiteral("INSERT INTO %1 (%2) VALUES (%3)")
+                      .arg(qiSyncQuote(t->name), cols.join(", "), marks.join(", "));
+        }
+        if (!exec(sql, binds))
+            return failWith(QStringLiteral("apply_failed"), m_lastError);
+
+        ++seq;                                               // one sequence number per record
+        for (const QiSyncChange *c : winners) {
+            if (!exec(QStringLiteral("INSERT INTO qivot_sync_fields "
+                                     "(tbl, pk, col, hlc, node, seq, base_hlc, base_node) "
+                                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                                     "ON CONFLICT (tbl, pk, col) DO UPDATE SET "
+                                     "hlc = excluded.hlc, node = excluded.node, seq = excluded.seq, "
+                                     "base_hlc = excluded.base_hlc, base_node = excluded.base_node"),
+                      { rec.first, rec.second, c->col, QVariant(c->hlc), c->node, QVariant(seq),
+                        c->baseHlc ? QVariant(c->baseHlc) : QVariant(),
+                        c->baseNode.isEmpty() ? QVariant() : QVariant(c->baseNode) }))
+                return failWith(QStringLiteral("apply_failed"), m_lastError);
+        }
+        result.accepted += winners.size();
+        notifications << QiChange{ t->name, exists ? QiChange::Updated : QiChange::Inserted, rec.second };
+    }
+
+    // Records whose parent is gone follow it.
+    qint64 stamp = qMax(maxHlc, clock());
+    QString orphanError;
+    if (!resolveOrphans(&seq, &stamp, &notifications, &orphanError))
+        return failWith(QStringLiteral("apply_failed"), orphanError);
+
+    if (!exec(QStringLiteral("UPDATE qivot_sync_clock SET applying = 0, seq = ?, hlc = max(hlc, ?) WHERE id = 1"),
+              { QVariant(seq), QVariant(qMax(maxHlc, stamp)) }))
+        return failWith(QStringLiteral("apply_failed"), m_lastError);
+    if (!tx.commit())
+        return failWith(QStringLiteral("apply_failed"),
+                        QStringLiteral("commit failed: %1").arg(m_connection.lastError().text()));
+
+    for (const QiChange &change : notifications)
+        m_connection.notifyChanged(change);
+    result.ok = true;
+    return result;
+}
+
+// ---- src/qisyncwire.cpp ------------------------------------------
+#include <QByteArray>
+#include <cmath>
+
+namespace {
+
+const qint64 qiSyncMaxSafeInteger = (qint64(1) << 53) - 1;
+
+bool qiSyncIsIntegerType(int type) {
+    switch (type) {
+    case QMetaType::Int: case QMetaType::UInt: case QMetaType::Long: case QMetaType::ULong:
+    case QMetaType::LongLong: case QMetaType::ULongLong: case QMetaType::Short:
+    case QMetaType::UShort: case QMetaType::Char: case QMetaType::SChar: case QMetaType::UChar:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool qiSyncParseDecimal(const QString &text, qint64 *value) {
+    if (text.isEmpty())
+        return false;
+    for (int i = 0; i < text.size(); ++i) {
+        const QChar ch = text.at(i);
+        if (!(ch.isDigit() || (i == 0 && ch == QLatin1Char('-') && text.size() > 1)))
+            return false;
+    }
+    bool ok = false;
+    *value = text.toLongLong(&ok);
+    return ok;
+}
+
+} // namespace
+
+QJsonValue QiSyncWire::encodeValue(const QVariant &value) {
+    if (!value.isValid() || value.isNull())
+        return QJsonValue(QJsonValue::Null);
+    const int type = value.userType();
+    if (type == QMetaType::Bool)
+        return QJsonValue(value.toBool());
+    if (qiSyncIsIntegerType(type)) {
+        if (type == QMetaType::ULongLong || type == QMetaType::ULong) {
+            const qulonglong u = value.toULongLong();
+            if (u <= qulonglong(qiSyncMaxSafeInteger))
+                return QJsonValue(double(u));
+            QJsonObject big;
+            big.insert(QStringLiteral("$int"), QString::number(u));
+            return big;
+        }
+        const qint64 n = value.toLongLong();
+        if (n >= -qiSyncMaxSafeInteger && n <= qiSyncMaxSafeInteger)
+            return QJsonValue(double(n));
+        QJsonObject big;
+        big.insert(QStringLiteral("$int"), QString::number(n));
+        return big;
+    }
+    if (type == QMetaType::Double || type == QMetaType::Float) {
+        const double d = value.toDouble();
+        if (!std::isfinite(d))
+            return QJsonValue(QJsonValue::Null);          // SQL REAL can't hold these either
+        return QJsonValue(d);
+    }
+    if (type == QMetaType::QByteArray) {
+        QJsonObject bytes;
+        bytes.insert(QStringLiteral("$bytes"), QString::fromLatin1(value.toByteArray().toBase64()));
+        return bytes;
+    }
+    return QJsonValue(value.toString());
+}
+
+bool QiSyncWire::decodeValue(const QJsonValue &json, QVariant *value, QString *error) {
+    switch (json.type()) {
+    case QJsonValue::Null:
+        *value = QVariant();
+        return true;
+    case QJsonValue::Bool:
+        *value = json.toBool();
+        return true;
+    case QJsonValue::String:
+        *value = json.toString();
+        return true;
+    case QJsonValue::Double: {
+        const double d = json.toDouble();
+        if (std::trunc(d) == d && std::fabs(d) <= double(qiSyncMaxSafeInteger))
+            *value = QVariant(qint64(d));
+        else
+            *value = QVariant(d);
+        return true;
+    }
+    case QJsonValue::Object: {
+        const QJsonObject o = json.toObject();
+        if (o.size() == 1 && o.contains(QStringLiteral("$int"))) {
+            qint64 n = 0;
+            const QString text = o.value(QStringLiteral("$int")).toString();
+            if (qiSyncParseDecimal(text, &n)) {
+                *value = QVariant(n);
+                return true;
+            }
+            bool ok = false;
+            const qulonglong u = text.toULongLong(&ok);   // beyond qint64: a quint64
+            if (ok && !text.startsWith(QLatin1Char('-'))) {
+                *value = QVariant(u);
+                return true;
+            }
+            *error = QStringLiteral("bad $int: %1").arg(text);
+            return false;
+        }
+        if (o.size() == 1 && o.contains(QStringLiteral("$bytes"))) {
+            const QByteArray b64 = o.value(QStringLiteral("$bytes")).toString().toLatin1();
+#if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
+            const auto decoded = QByteArray::fromBase64Encoding(b64, QByteArray::AbortOnBase64DecodingErrors);
+            if (!decoded) {
+                *error = QStringLiteral("bad $bytes");
+                return false;
+            }
+            *value = QVariant(decoded.decoded);
+#else
+            *value = QVariant(QByteArray::fromBase64(b64));
+#endif
+            return true;
+        }
+        *error = QStringLiteral("a value object must be {\"$int\": ...} or {\"$bytes\": ...}");
+        return false;
+    }
+    default:
+        *error = QStringLiteral("unsupported value");
+        return false;
+    }
+}
+
+QString QiSyncWire::encodeNumber(qint64 value) {
+    return QString::number(value);
+}
+
+bool QiSyncWire::decodeNumber(const QJsonValue &json, qint64 *value) {
+    if (json.isString())
+        return qiSyncParseDecimal(json.toString(), value) && *value >= 0;
+    if (json.isDouble()) {
+        const double d = json.toDouble();
+        if (std::trunc(d) != d || d < 0 || d > double(qiSyncMaxSafeInteger))
+            return false;
+        *value = qint64(d);
+        return true;
+    }
+    return false;
+}
+
+QJsonObject QiSyncWire::encodeChange(const QiSyncChange &c) {
+    QJsonObject o;
+    o.insert(QStringLiteral("table"), c.table);
+    o.insert(QStringLiteral("pk"), c.pk);
+    o.insert(QStringLiteral("col"), c.col);
+    o.insert(QStringLiteral("hlc"), encodeNumber(c.hlc));
+    o.insert(QStringLiteral("node"), c.node);
+    o.insert(QStringLiteral("value"), encodeValue(c.value));
+    if (c.baseHlc && !c.baseNode.isEmpty()) {
+        QJsonObject base;
+        base.insert(QStringLiteral("hlc"), encodeNumber(c.baseHlc));
+        base.insert(QStringLiteral("node"), c.baseNode);
+        o.insert(QStringLiteral("base"), base);
+    } else {
+        o.insert(QStringLiteral("base"), QJsonValue(QJsonValue::Null));
+    }
+    return o;
+}
+
+bool QiSyncWire::decodeChange(const QJsonObject &o, QiSyncChange *c, QString *error,
+                              const QString &defaultNode) {
+    for (const char *key : { "table", "pk", "col" }) {
+        const QJsonValue v = o.value(QLatin1String(key));
+        if (!v.isString() || v.toString().isEmpty()) {
+            *error = QStringLiteral("a change needs a non-empty \"%1\" string").arg(QLatin1String(key));
+            return false;
+        }
+    }
+    c->table = o.value(QStringLiteral("table")).toString();
+    c->pk = o.value(QStringLiteral("pk")).toString();
+    c->col = o.value(QStringLiteral("col")).toString();
+    if (!decodeNumber(o.value(QStringLiteral("hlc")), &c->hlc)) {
+        *error = QStringLiteral("a change needs \"hlc\" as a decimal string");
+        return false;
+    }
+    const QJsonValue node = o.value(QStringLiteral("node"));
+    c->node = node.isString() ? node.toString() : defaultNode;
+    if (c->node.isEmpty()) {
+        *error = QStringLiteral("a change needs a \"node\"");
+        return false;
+    }
+    if (!o.contains(QStringLiteral("value"))) {
+        *error = QStringLiteral("a change needs a \"value\"");
+        return false;
+    }
+    if (!decodeValue(o.value(QStringLiteral("value")), &c->value, error))
+        return false;
+
+    c->baseHlc = 0;
+    c->baseNode.clear();
+    const QJsonValue base = o.value(QStringLiteral("base"));
+    if (base.isObject()) {
+        const QJsonObject b = base.toObject();
+        if (!decodeNumber(b.value(QStringLiteral("hlc")), &c->baseHlc)
+            || !b.value(QStringLiteral("node")).isString()) {
+            *error = QStringLiteral("\"base\" needs \"hlc\" and \"node\"");
+            return false;
+        }
+        c->baseNode = b.value(QStringLiteral("node")).toString();
+    } else if (!base.isNull() && !base.isUndefined()) {
+        *error = QStringLiteral("\"base\" must be an object or null");
+        return false;
+    }
+    return true;
+}
+
+QJsonArray QiSyncWire::encodeChanges(const QList<QiSyncChange> &changes) {
+    QJsonArray out;
+    for (const QiSyncChange &c : changes)
+        out.append(encodeChange(c));
+    return out;
+}
+
+bool QiSyncWire::decodeChanges(const QJsonArray &json, QList<QiSyncChange> *changes,
+                               QString *error, const QString &defaultNode) {
+    changes->clear();
+    changes->reserve(json.size());
+    for (int i = 0; i < json.size(); ++i) {
+        if (!json.at(i).isObject()) {
+            *error = QStringLiteral("change %1 is not an object").arg(i);
+            return false;
+        }
+        QiSyncChange c;
+        if (!decodeChange(json.at(i).toObject(), &c, error, defaultNode)) {
+            *error = QStringLiteral("change %1: %2").arg(i).arg(*error);
+            return false;
+        }
+        *changes << c;
+    }
+    return true;
+}
+
+QJsonObject QiSyncWire::errorBody(const QString &code, const QString &message) {
+    QJsonObject o;
+    o.insert(QStringLiteral("protocol"), protocolVersion);
+    o.insert(QStringLiteral("error"), code);
+    o.insert(QStringLiteral("message"), message);
+    return o;
+}
+
+// ---- src/qiulid.cpp ----------------------------------------------
+#include <QDateTime>
+#include <QMutex>
+#include <QRandomGenerator>
+#include <cstring>
+
+namespace {
+
+const char qiUlidAlphabet[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// 128 bits: 6 bytes of time, 10 bytes of randomness, big-endian.
+struct QiUlidBits {
+    quint8 b[16];
+};
+
+QString qiUlidEncode(const QiUlidBits &bits) {
+    // 26 characters x 5 bits = 130 bits: the first character holds the top
+    // 3 bits (with two leading zero bits).
+    QString out(26, QChar('0'));
+    for (int i = 0; i < 26; ++i) {
+        const int start = i * 5 - 2;            // first bit of this character
+        int value = 0;
+        for (int k = 0; k < 5; ++k) {
+            const int bit = start + k;
+            value <<= 1;
+            if (bit >= 0)
+                value |= (bits.b[bit / 8] >> (7 - bit % 8)) & 1;
+        }
+        out[i] = QLatin1Char(qiUlidAlphabet[value]);
+    }
+    return out;
+}
+
+void qiUlidSetTime(QiUlidBits *bits, qint64 ms) {
+    for (int i = 0; i < 6; ++i)
+        bits->b[i] = quint8((quint64(ms) >> (8 * (5 - i))) & 0xff);
+}
+
+void qiUlidRandomize(QiUlidBits *bits) {
+    quint32 words[3];
+    QRandomGenerator::system()->fillRange(words, 3);
+    for (int i = 0; i < 10; ++i)
+        bits->b[6 + i] = quint8(words[i / 4] >> (8 * (i % 4)));
+}
+
+/// Add one to the 80-bit random part. FALSE if it overflowed.
+bool qiUlidIncrement(QiUlidBits *bits) {
+    for (int i = 15; i >= 6; --i) {
+        if (++bits->b[i] != 0)
+            return true;
+    }
+    return false;
+}
+
+QMutex qiUlidMutex;
+qint64 qiUlidLastMs = -1;
+QiUlidBits qiUlidLast;
+
+} // namespace
+
+QString qiUlid() {
+    QMutexLocker lock(&qiUlidMutex);
+    qint64 ms = QDateTime::currentMSecsSinceEpoch();
+    if (ms <= qiUlidLastMs) {
+        // Same millisecond (or the clock stepped back): count up, so ids from
+        // this process keep sorting in the order they were made.
+        ms = qiUlidLastMs;
+        if (!qiUlidIncrement(&qiUlidLast)) {
+            ms = ++qiUlidLastMs;                 // 2^80 ids in one ms: borrow the next
+            qiUlidSetTime(&qiUlidLast, ms);
+            qiUlidRandomize(&qiUlidLast);
+        }
+        return qiUlidEncode(qiUlidLast);
+    }
+    qiUlidLastMs = ms;
+    qiUlidSetTime(&qiUlidLast, ms);
+    qiUlidRandomize(&qiUlidLast);
+    return qiUlidEncode(qiUlidLast);
+}
+
+QString qiUlid(qint64 msecsSinceEpoch) {
+    QiUlidBits bits;
+    qiUlidSetTime(&bits, msecsSinceEpoch);
+    qiUlidRandomize(&bits);
+    return qiUlidEncode(bits);
+}
+
+qint64 qiUlidTime(const QString &ulid) {
+    if (ulid.size() != 26)
+        return -1;
+    quint64 ms = 0;
+    for (int i = 0; i < 10; ++i) {       // the first 10 characters: 50 bits, 48 used
+        const char c = ulid.at(i).toUpper().toLatin1();
+        const char *p = c ? strchr(qiUlidAlphabet, c) : nullptr;
+        if (!p)
+            return -1;
+        ms = (ms << 5) | quint64(p - qiUlidAlphabet);
+    }
+    if (ms >> 48)                        // the top 2 bits must be zero
+        return -1;
+    for (int i = 10; i < 26; ++i) {
+        const char c = ulid.at(i).toUpper().toLatin1();
+        if (!c || !strchr(qiUlidAlphabet, c))
+            return -1;
+    }
+    return qint64(ms);
 }
 
 // ---- src/qivalidation.cpp ----------------------------------------

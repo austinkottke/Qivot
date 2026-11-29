@@ -37,6 +37,7 @@ quits — handy for headless/offscreen CI (`QT_QPA_PLATFORM=offscreen`).
 | [`tutorial3`](tutorial3) | Foreign keys and loading a related model. |
 | [`tutorial4`](tutorial4) | Updating and deleting records. |
 | [`tutorial5`](tutorial5) | Ordering, limits, and aggregate queries. |
+| [`tutorial6`](tutorial6) | Offline sync, step by step: a phone and a laptop edit notes offline and merge them through a server, all inside one program. Shows merging by field, conflicts, and deletes. |
 | [`index`](index) | Creating indexes with `QiIndex`. |
 
 ### Schema & data
@@ -49,6 +50,7 @@ quits — handy for headless/offscreen CI (`QT_QPA_PLATFORM=offscreen`).
 | [`keyset`](keyset) | 📖 **Tutorial** — keyset / cursor pagination with `QiKeyset`: seek past the last key (`WHERE id > :cursor`) instead of `OFFSET`, so deep paging stays O(log n). Resumable cursors, descending + filtered paging. → [walkthrough](keyset/README.md) |
 | [`asyncquery`](asyncquery) | 📖 **Tutorial** — run queries off the UI thread with `QiAsync`, returning a `QFuture` (per-thread connection, `QT += concurrent`). The main thread keeps ticking while a 200k-row fetch runs on a worker. → [walkthrough](asyncquery/README.md) |
 | [`jsonhttp`](jsonhttp) | `QiJsonMapper` (synchronous JSON ↔ model, QtCore only) plus `QiJsonRequest` (fetch JSON over HTTP on a worker thread and map it). Runs offline against a tiny embedded server. |
+| [`syncnotes`](syncnotes) | Offline sync from the command line: each `--db` file is a device; edit notes offline, then merge them through `QiSyncServer` or the Node server. `demo.sh` walks through merging, conflicts and deletes. |
 | [`jsonnested`](jsonnested) | 📖 **Tutorial** — deserializing a nested JSON document (an order embedding its customer and line items) into a graph of related models by composing the mapper. → [walkthrough](jsonnested/README.md) |
 
 ### Qt Quick / reactive UI

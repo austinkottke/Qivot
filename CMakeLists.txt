@@ -12,6 +12,8 @@ set(CMAKE_AUTOMOC ON)
 option(QIVOT_WITH_NETWORK "Build the JSON-over-HTTP loader (requires Qt Network)" ON)
 option(QIVOT_BUILD_EXAMPLES "Build the example programs" OFF)
 option(QIVOT_WITH_QML "Build Qivot::qml: QiForm and the Qivot.Forms controls (requires Qt Qml and Quick)" OFF)
+option(QIVOT_WITH_SYNC_SERVER "Build Qivot::syncserver: QiSyncServer, when Qt 6.8+ with HttpServer is found" ON)
+option(QIVOT_BUILD_SYNC_TESTS "Build the HTTP sync test programs (tests/synchttp)" OFF)
 
 # --- Qt (works with both Qt 5.15+ and Qt 6) ---
 find_package(QT NAMES Qt6 Qt5 REQUIRED COMPONENTS Core Sql)
@@ -51,6 +53,11 @@ set(QIVOT_SOURCES
     src/qilistwriter.cpp
     src/qijsonmapper.cpp
     src/qicbormapper.cpp
+    src/qiulid.cpp
+    src/qisyncreplica.cpp
+    src/qisyncwire.cpp
+    src/qisynchub.cpp
+    src/qisync.cpp
     src/qimigrator.cpp
     src/qirecorder.cpp
     src/qivalidation.cpp
@@ -68,11 +75,11 @@ set(QIVOT_PUBLIC_HEADERS
     src/qifieldref.h src/qicolumns.h src/qirelation.h src/qikeyset.h src/qiconnectionpool.h
     src/qiftsindex.h src/qitransaction.h src/qigadget.h src/qilistmodel.h
     src/qiasync.h  # header-only and opt-in: a program that includes it links Qt Concurrent itself
-    src/qijsonmapper.h src/qicbormapper.h src/qimigrator.h src/qirecorder.h src/qirule.h src/qivalidation.h src/qischema.h src/qivot.h)
+    src/qijsonmapper.h src/qicbormapper.h src/qiulid.h src/qisyncreplica.h src/qisyncwire.h src/qisynchub.h src/qisync.h src/qimigrator.h src/qirecorder.h src/qirule.h src/qivalidation.h src/qischema.h src/qivot.h)
 
 if(QIVOT_WITH_NETWORK)
-    list(APPEND QIVOT_SOURCES src/qijsonrequest.cpp)
-    list(APPEND QIVOT_PUBLIC_HEADERS src/qijsonrequest.h)
+    list(APPEND QIVOT_SOURCES src/qijsonrequest.cpp src/qisynchttp.cpp)
+    list(APPEND QIVOT_PUBLIC_HEADERS src/qijsonrequest.h src/qisynchttp.h)
 endif()
 
 # --- The static library ---
@@ -103,6 +110,21 @@ if(QIVOT_WITH_QML)
     endif()
 endif()
 
+# --- Optional: the sync server (QiSyncServer over Qt HTTP Server, Qt 6.8+) ---
+if(QIVOT_WITH_SYNC_SERVER AND QT_VERSION_MAJOR EQUAL 6)
+    find_package(Qt6 6.8 QUIET COMPONENTS HttpServer)
+endif()
+if(QIVOT_WITH_SYNC_SERVER AND TARGET Qt6::HttpServer)
+    add_library(qivotsyncserver STATIC src/qisyncserver.cpp src/qisyncserver.h)
+    add_library(Qivot::syncserver ALIAS qivotsyncserver)
+    target_link_libraries(qivotsyncserver PUBLIC qivot Qt6::HttpServer)
+    set_target_properties(qivotsyncserver PROPERTIES PUBLIC_HEADER src/qisyncserver.h)
+    list(APPEND QIVOT_QT_COMPONENTS HttpServer)
+    set(QIVOT_HAS_SYNC_SERVER ON)
+elseif(QIVOT_WITH_SYNC_SERVER)
+    message(STATUS "Qivot: QiSyncServer is not built (it needs Qt 6.8+ with the HttpServer module)")
+endif()
+
 # QiModel uses offsetof on a polymorphic type on purpose (see the reflection
 # design); silence the warning to match the qmake build. It is PUBLIC because
 # QI_DECLARE_MODEL expands in the program's own files; the generator expression
@@ -123,6 +145,13 @@ install(TARGETS qivot
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qivot)
+
+if(QIVOT_HAS_SYNC_SERVER)
+    install(TARGETS qivotsyncserver
+        EXPORT QivotTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qivot)
+endif()
 
 install(EXPORT QivotTargets
     FILE QivotTargets.cmake
@@ -146,4 +175,11 @@ install(FILES
 
 if(QIVOT_BUILD_EXAMPLES)
     add_subdirectory(examples)
+endif()
+
+if(QIVOT_BUILD_SYNC_TESTS)
+    if(NOT QIVOT_HAS_SYNC_SERVER OR NOT QIVOT_WITH_NETWORK)
+        message(FATAL_ERROR "QIVOT_BUILD_SYNC_TESTS needs QIVOT_WITH_NETWORK and the sync server (Qt 6.8+ HttpServer)")
+    endif()
+    add_subdirectory(tests/synchttp)
 endif()

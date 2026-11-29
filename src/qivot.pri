@@ -52,6 +52,11 @@ QIVOT_HEADERS += \
     $$PWD/qilistmodel.h \
     $$PWD/qijsonmapper.h \
     $$PWD/qicbormapper.h \
+    $$PWD/qiulid.h \
+    $$PWD/qisyncreplica.h \
+    $$PWD/qisyncwire.h \
+    $$PWD/qisynchub.h \
+    $$PWD/qisync.h \
     $$PWD/qivot.h
 
 QIVOT_PRIV_HEADERS = \
@@ -89,6 +94,11 @@ SOURCES += \
     $$PWD/qilistwriter.cpp \
     $$PWD/qijsonmapper.cpp \
     $$PWD/qicbormapper.cpp \
+    $$PWD/qiulid.cpp \
+    $$PWD/qisyncreplica.cpp \
+    $$PWD/qisyncwire.cpp \
+    $$PWD/qisynchub.cpp \
+    $$PWD/qisync.cpp \
     $$PWD/qimigrator.cpp \
     $$PWD/qirecorder.cpp \
     $$PWD/qivalidation.cpp \

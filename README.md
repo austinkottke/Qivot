@@ -461,6 +461,7 @@ thread (with a tiny local server so it runs offline).
 **JSON, HTTP & QML** ·
 [JSON mapping](#json-mapping) ·
 [CBOR mapping](#cbor-mapping) ·
+[Offline sync](#offline-sync) ·
 [HTTP import](#loading-json-over-http-on-a-worker-thread) ·
 [Expose to QML](#exposing-models-to-qml)
 
@@ -1842,6 +1843,104 @@ User u = QiCborMapper::deserialize<User>(bytes, &err);
 if (err.error != QCborError::NoError)
     qWarning() << err.errorString();
 ```
+
+### Offline sync
+
+Let several devices edit the same data offline, then bring every copy into
+agreement through a server. Qivot records every write to a synced table (with
+`save()`, a bulk `update()` or raw SQL), and a sync pushes this device's edits and
+pulls everyone else's. Edits merge field by field.
+
+A synced model needs a string primary key that no other device will pick. Use
+`qiUlid()` for that:
+
+```c++
+class Note : public QiModel {
+    QI_MODEL
+public:
+    QiField<QString> noteId;
+    QiField<QString> title;
+    QiField<QString> body;
+};
+QI_DECLARE_MODEL_NOID(Note, "note",
+                      QI_FIELD(noteId, QiPrimary | QiNotNull),
+                      QI_FIELD(title), QI_FIELD(body));
+
+Note n;
+n.noteId = qiUlid();                         // "01JD3Q7Z8X5V0K2M4N6P8R0T2V"
+n.title = "Shopping";
+n.save();                                    // recorded for the next sync
+```
+
+**On the device**, after `createTables()`:
+
+```c++
+#include <qisynchttp.h>                      // qivot-network.pri, or CMake's QIVOT_WITH_NETWORK
+
+QiSync sync;                                 // on the default connection
+sync.addModel<Note>();
+sync.install();                              // safe to call on every start
+
+auto *http = new QiSyncHttpTransport(QUrl("https://example.com/sync"));
+http->setRawHeader("Authorization", "Bearer " + token);
+sync.setTransport(http);                     // QiSync owns it
+
+connect(&sync, &QiSync::synced,   [](const QiSyncStats &s) { /* s.pushed, s.pulled */ });
+connect(&sync, &QiSync::failed,   [](const QString &error, const QString &message, int status) {
+    // "network" (status 0) while offline: edits wait for the next sync
+});
+connect(&sync, &QiSync::conflict, [](const QiSyncConflict &c) {
+    // c.remoteWon: this device's edit to c.table/c.pk/c.col was replaced by
+    // one made elsewhere at the same time
+});
+
+sync.setAutoSync(30 * 1000);                 // every 30 s, and soon after local edits
+sync.syncNow();                              // or now; on a worker thread
+```
+
+**The server** is either `QiSyncServer` (Qt 6.8+ with HttpServer; CMake target
+`Qivot::syncserver`, or `qisyncserver.pri`):
+
+```c++
+QiSyncServer server;
+server.addModel<Note>();
+server.install();
+server.setAuthenticator([](const QHttpServerRequest &r) {
+    return r.value("Authorization") == "Bearer s3cret";
+});
+server.listen(QHostAddress::Any, 8080);      // serves /sync/push and /sync/pull
+```
+
+…or [the Node server](server/node), for a backend that isn't C++. It has no
+dependencies and needs only the sync schema, which `sync.replica().schema()`
+writes.
+
+How edits merge:
+
+- **Per field, the newer edit wins.** If the phone changed `title` and the
+  laptop changed `body`, both changes stay. If both changed `title`, the later
+  edit wins on every device. Device clocks don't need to agree: an edit made
+  after seeing another always counts as later.
+- **Conflicts are reported, not chosen.** When an edit is replaced by one made
+  without seeing it, the device that loses gets `QiSync::conflict`. Qivot's
+  automatic `createdAt` / `updatedAt` fields are never reported.
+- **Deletes are final.** A deleted record stays deleted, even if another device
+  edited it at the same time. A record whose parent is deleted is deleted too.
+- **Live models refresh** when synced changes arrive.
+
+Limits for now:
+- Everyone who can reach the server syncs every synced table. There is no
+  per-user data yet.
+- Devices and the Qivot server use SQLite.
+- All devices must sync the same columns.
+- A synced record's key can't change.
+
+The design is in [docs/sync-design.md](docs/sync-design.md) and the protocol in
+[docs/sync-protocol.md](docs/sync-protocol.md).
+To learn it step by step, run [`examples/tutorial6`](examples/tutorial6): a phone,
+a laptop and a server in one program, no setup. Then try
+[`examples/syncnotes`](examples/syncnotes), a command-line app that does the same
+over HTTP.
 
 ### Loading JSON over HTTP on a worker thread
 
